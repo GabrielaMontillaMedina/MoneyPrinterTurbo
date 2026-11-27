@@ -61,6 +61,13 @@ POSITIONS = {"bottom": "Abajo", "center": "Centro", "top": "Arriba"}
 LANGS = {"es-": "Español", "en-": "Inglés", "fr-": "Francés", "de-": "Alemán", "ko-": "Coreano",
          "pt-": "Portugués", "it-": "Italiano", "ja-": "Japonés", "zh-": "Chino",
          "todos": "Todos los idiomas"}
+DEFAULT_LANG = "en-"
+# Frase de muestra para «Escuchar» cuando aún no hay guion.
+SAMPLE_TEXT = {"es-": "Hola, así suena esta voz.", "en-": "Hi, this is how this voice sounds.",
+               "fr-": "Bonjour, voici comment sonne cette voix.", "de-": "Hallo, so klingt diese Stimme.",
+               "ko-": "안녕하세요, 이 목소리는 이렇게 들립니다.", "pt-": "Olá, é assim que esta voz soa.",
+               "it-": "Ciao, ecco come suona questa voce.", "ja-": "こんにちは、この声はこのように聞こえます。",
+               "zh-": "你好，这就是这个声音的样子。"}
 # Voz por defecto de cada idioma (Edge TTS, gratis).
 PREFERRED_VOICE = {"es-": "es-MX-Jorge", "en-": "en-US-Andrew", "fr-": "fr-FR-Henri", "de-": "de-DE-Conrad",
                    "ko-": "ko-KR-InJoon", "pt-": "pt-BR-Antonio", "it-": "it-IT-Diego",
@@ -411,8 +418,8 @@ def video_page():
             t_l, t_r = st.columns([3, 2], vertical_alignment="center")
             t_l.markdown("<div class='sp-card-title'>Voz</div>", unsafe_allow_html=True)
             listen = t_r.button("▶ Escuchar", key="listen", use_container_width=True)
-            saved_lang = config.ui.get("voice_lang", "es-")
-            st.session_state.setdefault("voice_lang_pick", saved_lang if saved_lang in LANGS else "es-")
+            saved_lang = config.ui.get("voice_lang", DEFAULT_LANG)
+            st.session_state.setdefault("voice_lang_pick", saved_lang if saved_lang in LANGS else DEFAULT_LANG)
             lang = st.selectbox("Idioma", list(LANGS), format_func=LANGS.get, key="voice_lang_pick",
                                 on_change=lambda: save_settings(
                                     "ui", {"voice_lang": st.session_state["voice_lang_pick"]}))
@@ -429,7 +436,7 @@ def video_page():
             if listen:
                 sample_file = os.path.join(utils.storage_dir("temp", create=True), "splicer-preview.mp3")
                 with st.spinner("Generando muestra…"):
-                    if voice.tts((script or subject or "Hola, así suena esta voz.")[:220],
+                    if voice.tts((script or subject or SAMPLE_TEXT.get(lang, SAMPLE_TEXT[DEFAULT_LANG]))[:220],
                                  voice_name, voice_rate, sample_file):
                         st.audio(sample_file)
 
@@ -796,7 +803,7 @@ def settings_page():
     st.session_state.setdefault("set_ollama_model", config.app.get("ollama_model_name", ""))
     st.session_state.setdefault("set_source", config.app.get("video_source", "pexels")
                                 if config.app.get("video_source") in FREE_SOURCES else "pexels")
-    st.session_state.setdefault("set_lang", config.ui.get("voice_lang", "es-"))
+    st.session_state.setdefault("set_lang", config.ui.get("voice_lang", DEFAULT_LANG))
     st.session_state.setdefault("set_subs", config.app.get("subtitle_provider", "edge")
                                 if config.app.get("subtitle_provider") in ("edge", "whisper") else "edge")
     for provider in FREE_SOURCES:
