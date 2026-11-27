@@ -78,11 +78,50 @@ def get_task_logs(task_id: str) -> list[str]:
         return list(_task_logs.get(task_id, ()))
 
 
+def split_for_terms(script: str, words_per_chunk: int = 220) -> list[str]:
+    """Divide el guion en tramos (por párrafos) para pedir referencias en orden narrativo."""
+    paragraphs = [p.strip() for p in (script or "").split("\n") if p.strip()]
+    chunks, current = [], []
+    for paragraph in paragraphs:
+        current.append(paragraph)
+        if sum(len(p.split()) for p in current) >= words_per_chunk:
+            chunks.append(" ".join(current))
+            current = []
+    if current:
+        chunks.append(" ".join(current))
+    return chunks
+
+
+def _publish(task_id: str, phase: str, progress: float, detail: str = "") -> None:
+    now = time.time()
+    sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=progress,
+                         generation_activity={"phase": phase, "detail": detail, "updated_at": now,
+                                              "started_at": now})
+
+
+def _terms_by_chunk(task_id: str, params: VideoParams) -> list[str]:
+    """Referencias visuales tramo a tramo (guiones largos), con progreso visible."""
+    from app.services import llm
+
+    chunks = split_for_terms(params.video_script)
+    terms: list[str] = []
+    for index, chunk in enumerate(chunks, start=1):
+        _publish(task_id, "terms", 1 + 4 * (index - 1) / max(len(chunks), 1), f"tramo {index} de {len(chunks)}")
+        try:
+            terms += llm.generate_terms(params.video_subject, chunk, amount=3, match_script_order=True)
+        except Exception as exc:  # un tramo sin referencias no detiene el video
+            logger.warning(f"no se pudieron sacar referencias del tramo {index}: {exc}")
+    unique = list(dict.fromkeys(t.strip() for t in terms if t and t.strip()))
+    sm.state.update_task(task_id, chunk_terms=unique)
+    return unique
+
+
 def _run_generation(
     task_id: str,
     params: VideoParams,
     capture_logs: bool,
     voice_preview: dict | None = None,
+    chunked_terms: bool = False,
 ) -> dict:
     """在后台线程中执行视频流水线，并只收集本任务线程的日志。"""
     log_handler_id = None
@@ -102,6 +141,9 @@ def _run_generation(
 
         # 生成期间持有配置锁，防止中途修改 Provider 或语音配置。
         with config.runtime_config_lock():
+            sm.state.update_task(task_id, generation_started_at=time.time())
+            if chunked_terms and (params.video_script or "").strip() and not params.video_terms:
+                params.video_terms = _terms_by_chunk(task_id, params) or None
             result = tm.start(task_id=task_id, params=params, voice_preview=voice_preview)
         if isinstance(result, dict) and result.get("videos"):
             # Copia legible en la carpeta de destino del usuario; un fallo aquí no
@@ -149,9 +191,13 @@ def submit_generation(
     params: VideoParams,
     capture_logs: bool = True,
     voice_preview: dict | None = None,
+    chunked_terms: bool = False,
 ) -> str:
     """
     登记并提交 WebUI 视频生成任务，调用后立即返回。
+
+    ``chunked_terms``: las referencias por tramo se calculan en el trabajo en segundo plano (no en la
+    página), así sobreviven a recargas y cambios de pestaña y su progreso se ve en la barra.
 
     任务状态在线程启动前写入，浏览器刷新也能查询到任务。
     """
@@ -167,7 +213,7 @@ def submit_generation(
             return task_id
         _active_submissions[signature] = task_id
     try:
-        _enqueue_generation(task_id, task_params, capture_logs, voice_preview_snapshot)
+        _enqueue_generation(task_id, task_params, capture_logs, voice_preview_snapshot, chunked_terms)
     except Exception:
         with _submission_lock:
             if _active_submissions.get(signature) == task_id:
@@ -176,7 +222,7 @@ def submit_generation(
     return task_id
 
 
-def _enqueue_generation(task_id, task_params, capture_logs, voice_preview_snapshot):
+def _enqueue_generation(task_id, task_params, capture_logs, voice_preview_snapshot, chunked_terms=False):
     submitted_at = time.time()
     sm.state.update_task(
         task_id,
@@ -194,6 +240,7 @@ def _enqueue_generation(task_id, task_params, capture_logs, voice_preview_snapsh
             params=task_params,
             capture_logs=capture_logs,
             voice_preview=voice_preview_snapshot,
+            chunked_terms=chunked_terms,
         )
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"

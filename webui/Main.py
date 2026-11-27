@@ -30,7 +30,7 @@ from app.config import config  # noqa: E402
 from app.models import const  # noqa: E402
 from app.models.schema import VideoAspect, VideoConcatMode, VideoParams  # noqa: E402
 from app.services import bgm as bgm_service  # noqa: E402
-from app.services import exporter, key_check, llm, shorts, voice, webui_task  # noqa: E402
+from app.services import exporter, key_check, llm, modal_voice, shorts, voice, webui_task  # noqa: E402
 from app.services import state as sm  # noqa: E402
 from app.utils import utils  # noqa: E402
 
@@ -131,14 +131,87 @@ def edge_voices() -> list[str]:
     return voice.get_all_azure_voices()
 
 
-def voice_label(name: str) -> str:
-    # "es-MX-JorgeNeural-Male" -> "Jorge · es-MX · masculina"
+LANGUAGE_NAMES = {
+    "en": "Inglés", "fr": "Francés", "de": "Alemán", "ko": "Coreano", "es": "Español", "pt": "Portugués",
+    "it": "Italiano", "ja": "Japonés", "zh": "Chino", "ar": "Árabe", "nl": "Neerlandés", "ru": "Ruso",
+    "tr": "Turco", "pl": "Polaco", "sv": "Sueco", "da": "Danés", "nb": "Noruego", "fi": "Finés", "el": "Griego",
+    "he": "Hebreo", "hi": "Hindi", "id": "Indonesio", "ms": "Malayo", "th": "Tailandés", "vi": "Vietnamita",
+    "uk": "Ucraniano", "cs": "Checo", "hu": "Húngaro", "ro": "Rumano", "bg": "Búlgaro", "hr": "Croata",
+    "sk": "Eslovaco", "sl": "Esloveno", "sr": "Serbio", "ca": "Catalán", "gl": "Gallego", "fil": "Filipino",
+    "fa": "Persa", "ur": "Urdu", "bn": "Bengalí", "ta": "Tamil", "te": "Telugu", "sw": "Suajili",
+    "af": "Afrikáans", "zu": "Zulú", "ga": "Irlandés", "cy": "Galés", "is": "Islandés", "et": "Estonio",
+    "lv": "Letón", "lt": "Lituano", "mt": "Maltés",
+}
+REGION_NAMES = {
+    "US": "EE. UU.", "GB": "Reino Unido", "AU": "Australia", "CA": "Canadá", "IN": "India", "IE": "Irlanda",
+    "NZ": "Nueva Zelanda", "ZA": "Sudáfrica", "PH": "Filipinas", "SG": "Singapur", "KE": "Kenia", "NG": "Nigeria",
+    "HK": "Hong Kong", "TZ": "Tanzania", "FR": "Francia", "BE": "Bélgica", "CH": "Suiza", "DE": "Alemania",
+    "AT": "Austria", "KR": "Corea del Sur", "ES": "España", "MX": "México", "AR": "Argentina", "CO": "Colombia",
+    "CL": "Chile", "PE": "Perú", "VE": "Venezuela", "US-es": "EE. UU.", "BR": "Brasil", "PT": "Portugal",
+    "IT": "Italia", "JP": "Japón", "CN": "China continental", "TW": "Taiwán", "NL": "Países Bajos",
+    "SA": "Arabia Saudí", "EG": "Egipto", "AE": "Emiratos", "MA": "Marruecos", "RU": "Rusia",
+}
+# Acento principal de cada idioma: va primero en la lista.
+MAIN_REGION = {"en": "US", "fr": "FR", "de": "DE", "ko": "KR", "es": "MX", "pt": "BR", "it": "IT",
+               "ja": "JP", "zh": "CN"}
+
+
+def _voice_parts(name: str):
     parts = name.split("-")
     if len(parts) < 4:
+        return None
+    lang, region = parts[0], parts[1]
+    raw = parts[2]
+    return {
+        "lang": lang, "region": region,
+        "person": raw.replace("MultilingualNeural", "").replace("Neural", ""),
+        "multi": "Multilingual" in raw,
+        "gender": "mujer" if parts[-1] == "Female" else "hombre",
+    }
+
+
+def language_label(name: str) -> str:
+    """«Inglés (EE. UU.)» a partir de «en-US-…»."""
+    info = _voice_parts(name)
+    if not info:
         return name
-    person = parts[2].replace("Neural", "").replace("Multilingual", " multi")
-    gender = "femenina" if parts[-1] == "Female" else "masculina"
-    return f"{person} · {parts[0]}-{parts[1]} · {gender}"
+    language = LANGUAGE_NAMES.get(info["lang"], info["lang"])
+    return f"{language} ({REGION_NAMES.get(info['region'], info['region'])})"
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def modal_library(path: str, has_connection: bool) -> list:
+    return modal_voice.list_voices(path) if has_connection else []
+
+
+def modal_voices() -> dict:
+    """{voice_name: LibraryVoice} de la biblioteca de VideoForge (solo si hay código de conexión)."""
+    voices = modal_library(str(modal_voice.library_dir()), modal_voice.connection() is not None)
+    return {v.voice_name: v for v in voices}
+
+
+def voice_label(name: str) -> str:
+    # "en-US-AndrewMultilingualNeural-Male" -> "Inglés (EE. UU.) · Andrew · hombre · ★ multilingüe"
+    cloned = modal_voices().get(name)
+    if cloned:
+        language = LANGUAGE_NAMES.get(cloned.language, cloned.language)
+        return f"{language} · {cloned.name} · {cloned.gender} · ☁ clonada (Modal)"
+    info = _voice_parts(name)
+    if not info:
+        return name
+    extra = " · ★ multilingüe" if info["multi"] else ""
+    return f"{language_label(name)} · {info['person']} · {info['gender']}{extra}"
+
+
+def voice_sort_key(name: str):
+    """Agrupa por idioma; dentro, acento principal primero y voces multilingües antes."""
+    info = _voice_parts(name)
+    if not info:
+        return ("~", 1, 1, name)
+    language = LANGUAGE_NAMES.get(info["lang"], info["lang"])
+    main = 0 if MAIN_REGION.get(info["lang"]) == info["region"] else 1
+    return (language, main, REGION_NAMES.get(info["region"], info["region"]), 0 if info["multi"] else 1,
+            info["person"])
 
 
 def fmt_minutes(seconds: float) -> str:
@@ -215,11 +288,78 @@ def subtitle_preview(text: str, color: str, stroke: str, size: int, position: st
             f"text-shadow: {shadow};'>{esc(text)}</span></div>")
 
 
+PHASE_TEXT = {
+    "queued": "En cola, empieza en un momento…",
+    "preparing": "Preparando el trabajo…",
+    "script": "Escribiendo el guion con Ollama…",
+    "terms": "Buscando referencias visuales con Ollama",
+    "audio": "Generando la voz…",
+    "subtitle": "Creando los subtítulos…",
+    "materials": "Buscando y descargando clips…",
+    "downloading": "Descargando clips…",
+    "verifying": "Comprobando los clips descargados…",
+    "rendering": "Montando y renderizando el video…",
+}
+FAILED_STAGE_TEXT = {"script": "el guion", "terms": "las referencias", "audio": "la voz", "subtitle": "los subtítulos",
+                     "materials": "los clips", "video": "el render", "preflight": "la comprobación inicial",
+                     "pipeline": "el proceso", "webui_worker": "el proceso"}
+
+
+def _clock(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    return f"{seconds // 3600}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}" if seconds >= 3600 \
+        else f"{seconds // 60}:{seconds % 60:02d}"
+
+
+def progress_card(task: dict) -> str:
+    state = task.get("state")
+    pct = max(0.0, min(100.0, float(task.get("progress") or 0)))
+    activity = task.get("generation_activity") or {}
+    phase = activity.get("phase", "queued")
+    started = task.get("generation_started_at") or task.get("generation_submitted_at") or time.time()
+    elapsed = time.time() - float(started)
+    subject = task.get("video_subject") or "Tu video"
+    if state == const.TASK_STATE_COMPLETE:
+        pct, css, title = 100.0, "done", "Video listo"
+        line = f"Terminado en {_clock(elapsed)}"
+        if task.get("export_dir"):
+            line += f" · guardado en {task['export_dir']}"
+        eta = ""
+    elif state == const.TASK_STATE_FAILED:
+        css, title = "failed", "Algo falló"
+        stage = FAILED_STAGE_TEXT.get(task.get("failed_stage", ""), task.get("failed_stage", "?"))
+        line = f"Falló en {stage}: {task.get('error', '')}"
+        eta = ""
+    else:
+        css, title = "running", "Generando"
+        line = PHASE_TEXT.get(phase, "Trabajando…")
+        if activity.get("detail"):
+            line += f" · {activity['detail']}"
+        if phase in ("materials", "downloading") and 40 <= pct <= 50:
+            line += f" · {(pct - 40) * 10:.0f}% de los clips"
+        if phase == "rendering" and pct > 50:
+            line += f" · {(pct - 50) * 2:.0f}%"
+        eta = f" · quedan ≈ {_clock(elapsed * (100 - pct) / pct)}" if pct >= 8 else ""
+    return (f"<div class='sp-progress {css}'>"
+            f"<div class='head'><div><div class='k'>{esc(title)}</div><div class='t'>{esc(subject)}</div></div>"
+            f"<div class='pct'>{pct:.0f}%</div></div>"
+            f"<div class='bar'><div class='fill' style='width:{pct:.1f}%'></div></div>"
+            f"<div class='line'><span>{esc(line)}</span><span class='time'>{_clock(elapsed)} transcurrido{esc(eta)}</span></div>"
+            f"{pipeline_html(task)}</div>")
+
+
+def clear_task():
+    st.session_state.pop("video_task", None)
+    st.query_params.pop("task", None)
+
+
 def pipeline_html(task: dict | None) -> str:
     state = (task or {}).get("state")
     phase = ((task or {}).get("generation_activity") or {}).get("phase", "")
     failed_stage = (task or {}).get("failed_stage") or ""
     active = next((i for i, (_, phases) in enumerate(PIPELINE) if phase in phases), -1)
+    if task is not None and active == -1 and phase in ("queued", "preparing"):
+        active = 0
     if state == const.TASK_STATE_COMPLETE:
         active = len(PIPELINE)
     cells = []
@@ -282,6 +422,8 @@ def start_ollama():
 
 # Estado inicial: sección y borrador guardado.
 st.session_state.setdefault("section", "video")
+if "video_task" not in st.session_state and st.query_params.get("task"):
+    st.session_state["video_task"] = st.query_params["task"]
 if "draft_loaded" not in st.session_state:
     draft = load_draft()
     st.session_state.setdefault("subject", draft.get("subject", ""))
@@ -395,13 +537,14 @@ def video_page():
                 f"{fmt_minutes(words / WORDS_PER_MINUTE * 60)}</div>".replace(",", "."),
                 unsafe_allow_html=True)
             with st.container(key="scriptfoot"):
-                terms = st.session_state.get("last_terms") or []
+                current = sm.state.get_task(st.session_state["video_task"]) if st.session_state.get("video_task") else None
+                terms = (current or {}).get("chunk_terms") or (current or {}).get("terms") or []
                 if terms:
                     chips = "".join(f"<span class='sp-chip'>{esc(t)}</span>" for t in terms[:4])
                     more = (f"<span class='sp-chip muted'>+ {len(terms) - 4} más</span>"
                             if len(terms) > 4 else "")
                 else:
-                    tramos = len(split_for_terms(script)) if script.strip() else 0
+                    tramos = len(webui_task.split_for_terms(script)) if script.strip() else 0
                     chips, more = f"<span class='sp-chip muted'>se buscan al generar · {tramos} tramos</span>", ""
                 md(f"<div class='sp-chips'><span class='label'>Clips por tramo:</span>{chips}{more}</div>")
 
@@ -424,15 +567,31 @@ def video_page():
                                 on_change=lambda: save_settings(
                                     "ui", {"voice_lang": st.session_state["voice_lang_pick"]}))
             voices = edge_voices()
-            filtered = [v for v in voices if lang == "todos" or v.startswith(lang)] or voices
+            filtered = sorted([v for v in voices if lang == "todos" or v.startswith(lang)] or voices,
+                              key=voice_sort_key)
+            cloned = [name for name, v in modal_voices().items()
+                      if lang == "todos" or v.language == lang.rstrip("-")]
+            filtered = sorted(cloned, key=lambda n: voice_label(n)) + filtered
             preferred = PREFERRED_VOICE.get(lang, "")
             default_voice = next((i for i, v in enumerate(filtered) if preferred and v.startswith(preferred)), 0)
-            md(f"<div class='sp-row'><span>Voz</span><span class='v'>{len(filtered)} disponibles</span></div>")
+            accents = len({v.split("-")[1] for v in filtered if v.count("-") >= 3})
+            md(f"<div class='sp-row'><span>Voz</span><span class='v'>{len(filtered)} voces · "
+               f"{accents} acento{'s' if accents != 1 else ''}</span></div>")
             voice_name = st.selectbox("Voz", filtered, index=default_voice, format_func=voice_label,
                                       key=f"voice_{lang}", label_visibility="collapsed")
+            chosen_clone = modal_voices().get(voice_name)
+            if chosen_clone:
+                minutes = len(script.split()) / WORDS_PER_MINUTE
+                engine_name = {"omnivoice": "OmniVoice", "qwen": "Qwen3-TTS"}[modal_voice.engine()]
+                md(f"<div class='sp-meta'><span class='sp-dot warn'></span>Se genera en tu GPU de Modal "
+                   f"({esc(engine_name)}) · ≈ {minutes:.0f} min de audio · ≈ "
+                   f"${modal_voice.estimate_cost(len(script.split())):.2f}</div>")
             value_row("Velocidad", f"{st.session_state.get('rate', 1.0):.2f}×")
             voice_rate = st.slider("Velocidad", 0.8, 1.4, 1.0, 0.05, key="rate",
                                    label_visibility="collapsed")
+            if listen and chosen_clone and chosen_clone.preview_path:
+                st.audio(chosen_clone.preview_path)   # muestra guardada: no enciende la GPU
+                listen = False
             if listen:
                 sample_file = os.path.join(utils.storage_dir("temp", create=True), "splicer-preview.mp3")
                 with st.spinner("Generando muestra…"):
@@ -506,23 +665,8 @@ def video_page():
         st.warning(problem)
 
     if generate:
-        terms = None
-        if ai_terms:
-            chunks = split_for_terms(script)
-            terms = []
-            progress = st.progress(0.0, "Buscando referencias visuales para cada tramo…")
-            for i, chunk in enumerate(chunks, start=1):
-                try:
-                    terms += llm.generate_terms(subject, chunk, amount=3, match_script_order=True)
-                except Exception as exc:
-                    st.warning(f"Tramo {i}: no se pudieron sacar referencias ({exc})")
-                progress.progress(i / len(chunks), f"Referencias visuales {i}/{len(chunks)}")
-            terms = list(dict.fromkeys(t.strip() for t in terms if t.strip())) or None
-            progress.empty()
-            st.session_state["last_terms"] = terms or []
-
         params = VideoParams(
-            video_subject=subject.strip(), video_script=script.strip(), video_terms=terms,
+            video_subject=subject.strip(), video_script=script.strip(), video_terms=None,
             paragraph_number=paragraphs, video_aspect=VideoAspect.landscape,
             video_source=config.app.get("video_source", "pexels"),
             video_concat_mode=VideoConcatMode.sequential, match_materials_to_script=True,
@@ -535,39 +679,50 @@ def video_page():
             bgm_file=bgm_file, bgm_volume=bgm_volume,
             n_threads=max(2, (os.cpu_count() or 4) // 2),
         )
-        st.session_state["video_task"] = webui_task.submit_generation(
-            task_id=utils.get_uuid(), params=params)
+        task_id = webui_task.submit_generation(task_id=utils.get_uuid(), params=params,
+                                               chunked_terms=ai_terms)
+        st.session_state["video_task"] = task_id
+        st.query_params["task"] = task_id      # sobrevive a recargar el navegador
 
     @st.fragment(run_every=2)
     def task_panel():
         task_id = st.session_state.get("video_task")
-        task = (sm.state.get_task(task_id) or {}) if task_id else None
-        md(pipeline_html(task))
+        task = (sm.state.get_task(task_id) or None) if task_id else None
         if not task:
+            md(pipeline_html(None))
             return
         state = task.get("state")
         if state == const.TASK_STATE_COMPLETE:
-            st.success("Video listo. Puedes sacarle la versión vertical o los shorts.")
+            md(progress_card(task))
             for path in task.get("videos") or []:
                 st.video(path)
             export_dir = task.get("export_dir")
-            if export_dir:
-                md(f"<div class='sp-meta'>Guardado en {esc(export_dir)}</div>")
-            b1, b2, _ = st.columns([1, 1, 2])
-            if export_dir:
-                b1.button("Abrir carpeta", key="open_task_folder", on_click=open_folder,
-                          args=(export_dir,), use_container_width=True)
-            b2.button("Sacar shorts", key="task_to_shorts", on_click=go, args=("shorts",),
-                      use_container_width=True)
+            folder = export_dir or os.path.dirname((task.get("videos") or [""])[0])
+            md("<div class='sp-card-title' style='margin-top:4px'>Tu video está en esta carpeta</div>")
+            st.code(folder, language=None)
+            b1, b2, b3, _ = st.columns([1, 1, 1, 2])
+            if folder:
+                b1.button("Abrir carpeta", key="open_task_folder", type="primary", on_click=open_folder,
+                          args=(folder,), use_container_width=True)
+            b2.button("Crear shorts de este video →", key="task_to_shorts", on_click=pick_for_shorts,
+                      args=((task.get("videos") or [""])[0],), use_container_width=True)
+            b3.button("Nuevo video", key="task_new", on_click=clear_task, use_container_width=True)
             folder_notice()
-        elif state == const.TASK_STATE_FAILED:
-            st.error(f"Falló en «{task.get('failed_stage', '?')}»: {task.get('error', '')}")
         else:
-            logs = webui_task.get_task_logs(task_id)
-            if logs:
-                st.code("\n".join(logs[-6:]), language=None)
+            md(progress_card(task))
+            if state == const.TASK_STATE_FAILED:
+                st.button("Cerrar", key="task_close", on_click=clear_task)
+        logs = webui_task.get_task_logs(task_id)
+        if logs:
+            with st.expander("Ver registro"):
+                st.code("\n".join(logs[-40:]), language=None)
 
     task_panel()
+
+    g_l, g_r = st.columns([4, 1], vertical_alignment="bottom")
+    g_l.markdown("<div class='sp-section'>Tus videos</div>", unsafe_allow_html=True)
+    g_r.button("Ver todos →", key="home_all_videos", on_click=go, args=("library",), use_container_width=True)
+    video_gallery(6, "home")
 
 
 # ---------------------------------------------------------------------------
@@ -684,6 +839,25 @@ def pick_for_shorts(path: str):
     go("shorts")
 
 
+def video_gallery(limit: int, key_prefix: str, columns: int = 3):
+    videos = shorts.list_task_videos(limit=limit)
+    if not videos:
+        md("<div class='sp-empty'>Todavía no has generado videos. Cuando termines el primero aparecerá aquí.</div>")
+        return
+    cols = st.columns(columns, gap="medium")
+    for i, item in enumerate(videos):
+        with cols[i % columns]:
+            with st.container(border=True, key=f"card_{key_prefix}_{i}"):
+                st.video(item.final_video)
+                md(f"<div class='sp-clip-title'>{esc(item.topic or 'Sin título')}</div>"
+                   f"<div class='sp-clip-meta'>{esc(item.label.split(' · ')[-1])}</div>")
+                b1, b2 = st.columns(2)
+                b1.button("Abrir carpeta", key=f"{key_prefix}_open_{i}", on_click=open_video_folder,
+                          args=(item.final_video, item.topic), use_container_width=True)
+                b2.button("Crear shorts →", key=f"{key_prefix}_shorts_{i}", on_click=pick_for_shorts,
+                          args=(item.final_video,), use_container_width=True)
+
+
 def library_page():
     page_head("TUS VIDEOS", "Biblioteca")
     destination = exporter.output_dir()
@@ -693,22 +867,7 @@ def library_page():
         h_r.button("Abrir carpeta", key="open_output_dir", on_click=open_folder, args=(str(destination),),
                    use_container_width=True)
     folder_notice()
-    videos = shorts.list_task_videos(limit=60)
-    if not videos:
-        md("<div class='sp-empty'>Todavía no has generado videos. Empieza en <b>Video 16:9</b>.</div>")
-        return
-    cols = st.columns(3, gap="medium")
-    for i, item in enumerate(videos):
-        with cols[i % 3]:
-            with st.container(border=True, key=f"card_lib_{i}_5"):
-                st.video(item.final_video)
-                md(f"<div class='sp-clip-title'>{esc(item.topic or 'Sin título')}</div>"
-                   f"<div class='sp-clip-meta'>{esc(item.label.split(' · ')[-1])}</div>")
-                b1, b2 = st.columns(2)
-                b1.button("Sacar shorts", key=f"lib_{i}", on_click=pick_for_shorts,
-                          args=(item.final_video,), use_container_width=True)
-                b2.button("Abrir carpeta", key=f"lib_open_{i}", on_click=open_video_folder,
-                          args=(item.final_video, item.topic), use_container_width=True)
+    video_gallery(60, "lib")
 
 
 # ---------------------------------------------------------------------------
@@ -742,6 +901,22 @@ def _save_ollama():
               "ollama_base_url": st.session_state.get("set_ollama_url", "").strip(),
               "ollama_model_name": (st.session_state.get("set_ollama_model") or "").strip()})
     refresh_ollama()
+
+
+def _save_modal_code():
+    code = st.session_state.get("set_modal_code", "").strip()
+    if code:
+        try:
+            modal_voice.parse_code(code)
+        except ValueError as exc:
+            st.session_state["modal_msg"] = (False, str(exc))
+            return
+    _persist({"modal_voice_code": code})
+    modal_library.clear()
+
+
+def _test_modal():
+    st.session_state["modal_msg"] = modal_voice.health()
 
 
 def _save_output_dir():
@@ -841,6 +1016,44 @@ def settings_page():
                           use_container_width=True)
             if st.session_state.get("ollama_start_msg"):
                 md(f"<div class='sp-meta'>{esc(st.session_state.pop('ollama_start_msg'))}</div>")
+
+        with st.container(border=True, key="card_10"):
+            md("<div class='sp-card-title'>Voces clonadas · Modal<span class='meta'>tu GPU en la nube</span></div>")
+            st.session_state.setdefault("set_modal_code", config.app.get("modal_voice_code", ""))
+            st.text_input("Código de conexión (vfv1.…)", key="set_modal_code", type="password",
+                          on_change=_save_modal_code,
+                          help="El de VideoForge (Voces > Nube). Se guarda solo en tu config.toml.")
+            conn = modal_voice.connection()
+            if conn:
+                engines = [{"omnivoice": "OmniVoice", "qwen": "Qwen3-TTS"}[e] for e in conn["urls"]]
+                md(f"<div class='sp-meta'><span class='sp-dot ok'></span>Código guardado · "
+                   f"{esc(', '.join(engines))}</div>")
+                st.session_state.setdefault("set_modal_engine", modal_voice.engine())
+                st.radio("Motor", list(conn["urls"]), key="set_modal_engine", horizontal=True,
+                         format_func={"omnivoice": "OmniVoice · rápido · ≈ $0,11 / 15 min · no comercial",
+                                      "qwen": "Qwen3-TTS · mejor calidad · ≈ $0,59 / 15 min · comercial"}.get,
+                         on_change=lambda: _persist({"modal_voice_engine": st.session_state["set_modal_engine"]}))
+            elif config.app.get("modal_voice_code"):
+                md("<div class='sp-meta'><span class='sp-dot off'></span>El código guardado no es válido</div>")
+            st.session_state.setdefault("set_modal_lib", str(modal_voice.library_dir()))
+            st.text_input("Biblioteca de voces", key="set_modal_lib",
+                          on_change=lambda: (_persist({"modal_voice_library": st.session_state["set_modal_lib"].strip()}),
+                                             modal_library.clear()))
+            lib = modal_voice.list_voices(st.session_state["set_modal_lib"])
+            if lib:
+                groups = {}
+                for v in lib:
+                    groups.setdefault(LANGUAGE_NAMES.get(v.language, v.language or "?"), []).append(v.name)
+                md("<div class='sp-meta'>" + esc(f"{len(lib)} voces · ") + " · ".join(
+                    f"{esc(k)}: {esc(', '.join(n))}" for k, n in sorted(groups.items())) + "</div>")
+            else:
+                md("<div class='sp-meta'><span class='sp-dot off'></span>No encuentro voces en esa carpeta</div>")
+            if conn:
+                st.button("Probar conexión", key="test_modal", on_click=_test_modal,
+                          help="Enciende tu GPU de Modal unos segundos (≈ $0,01).")
+                if st.session_state.get("modal_msg"):
+                    ok, msg = st.session_state.pop("modal_msg")
+                    md(f"<div class='sp-meta'><span class='sp-dot {'ok' if ok else 'off'}'></span>{esc(msg)}</div>")
 
         with st.container(border=True, key="card_7"):
             md("<div class='sp-card-title'>Voz y subtítulos</div>")

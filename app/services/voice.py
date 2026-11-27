@@ -616,6 +616,11 @@ def tts(
         logger.warning("the script has no text to narrate once emoji are removed")
         return None
     text = narration
+    # Voces clonadas de la biblioteca de VideoForge, generadas en la GPU de Modal del usuario.
+    from app.services import modal_voice
+
+    if modal_voice.is_modal_voice(voice_name):
+        return modal_voice.tts(utils.remove_pause_tags(text), voice_name, voice_rate, voice_file)
     # 无停顿标签时，原样直通原始文本，避免无意义的正则处理或空白截断
     if not utils.has_pause_tags(text):
         return _single_tts(
