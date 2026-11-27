@@ -2,6 +2,7 @@ import copy
 import errno
 import json
 import os
+import re
 import shutil
 import socket
 import tempfile
@@ -355,15 +356,26 @@ def get_container_default_gateway_ip(route_path: str = "/proc/net/route") -> str
     return ""
 
 
+def prefer_ipv4_loopback(url: str) -> str:
+    """
+    Cambia «localhost» por 127.0.0.1 en una URL local.
+
+    Ollama escucha solo en 127.0.0.1. En Windows «localhost» intenta antes ::1
+    y cada conexión espera ~2 s a que falle antes de probar IPv4.
+    """
+    return re.sub(r"^(\w+://)localhost(?=[:/]|$)", r"\g<1>127.0.0.1", (url or "").strip())
+
+
 def get_default_ollama_base_url() -> str:
     """
     返回 Ollama 的默认 OpenAI-compatible base_url。
 
     用户显式配置 `ollama_base_url` 时不会走这里；这里只处理“未配置时的
-    最佳默认值”。容器内默认指向宿主机，普通本机运行默认指向 localhost。
+    最佳默认值”。容器内默认指向宿主机，普通本机运行默认指向 127.0.0.1
+    (no «localhost»: ver prefer_ipv4_loopback).
     """
     if not is_running_in_container():
-        return "http://localhost:11434/v1"
+        return "http://127.0.0.1:11434/v1"
 
     if _can_resolve_hostname(_DOCKER_HOST_GATEWAY_NAME):
         return f"http://{_DOCKER_HOST_GATEWAY_NAME}:11434/v1"

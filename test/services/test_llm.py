@@ -403,9 +403,10 @@ class TestLiteLLMProvider(unittest.TestCase):
 
         return openai_client, fake_completions, result
 
-    def test_ollama_default_base_url_uses_localhost_outside_container(self):
+    def test_ollama_default_base_url_uses_ipv4_loopback_outside_container(self):
         """
-        普通本机运行时，Ollama 默认仍然使用 localhost，避免影响已有用户。
+        Fuera de un contenedor, Ollama usa 127.0.0.1: «localhost» espera ~2 s en
+        Windows intentando ::1 antes de IPv4.
         """
         self._use_ollama_provider()
 
@@ -416,7 +417,7 @@ class TestLiteLLMProvider(unittest.TestCase):
 
         self.assertEqual(
             openai_client.call_args.kwargs,
-            {"api_key": "ollama", "base_url": "http://localhost:11434/v1"},
+            {"api_key": "ollama", "base_url": "http://127.0.0.1:11434/v1"},
         )
         self.assertEqual(
             fake_completions.kwargs,

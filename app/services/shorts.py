@@ -403,6 +403,7 @@ class ShortsJob:
     status: str = "pending"   # pending | running | complete | failed
     message: str = ""
     outputs: list[dict] = field(default_factory=list)
+    export_dir: str | None = None
 
 
 _jobs: dict[str, ShortsJob] = {}
@@ -481,6 +482,8 @@ def start_job(
                     job.done = i
             with open(os.path.join(output_dir, "shorts.json"), "w", encoding="utf-8") as fh:
                 json.dump(job.outputs, fh, ensure_ascii=False, indent=2)
+            from app.services import exporter
+            job.export_dir = exporter.export_shorts(source.topic, source.final_video, job.outputs)
             job.status = "complete"
             job.message = "Listo"
         except Exception as exc:

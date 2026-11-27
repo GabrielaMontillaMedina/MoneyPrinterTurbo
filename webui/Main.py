@@ -29,7 +29,7 @@ from app.config import config  # noqa: E402
 from app.models import const  # noqa: E402
 from app.models.schema import VideoAspect, VideoConcatMode, VideoParams  # noqa: E402
 from app.services import bgm as bgm_service  # noqa: E402
-from app.services import key_check, llm, shorts, voice, webui_task  # noqa: E402
+from app.services import exporter, key_check, llm, shorts, voice, webui_task  # noqa: E402
 from app.services import state as sm  # noqa: E402
 from app.utils import utils  # noqa: E402
 
@@ -93,7 +93,18 @@ def ollama_models(root: str) -> list[str] | None:
 
 def ollama_root(base_url: str | None = None) -> str:
     base = base_url or config.app.get("ollama_base_url") or config.get_default_ollama_base_url()
-    return base.rstrip("/").removesuffix("/v1")
+    return config.prefer_ipv4_loopback(base).rstrip("/").removesuffix("/v1")
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def ollama_status(root: str, model: str):
+    return key_check.check_ollama(root, model)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_key_check(provider: str, key: str):
+    """Verificación de una clave guardada; se repite como mucho una vez por hora."""
+    return key_check.CHECKS[provider](key)
 
 
 @st.cache_data(show_spinner=False)
@@ -205,9 +216,33 @@ def go(section: str):
     st.session_state["section"] = section
 
 
+def refresh_ollama():
+    ollama_models.clear()
+    ollama_status.clear()
+
+
+def open_folder(path: str):
+    if not exporter.open_folder(path):
+        st.session_state["folder_msg"] = f"No encuentro la carpeta: {path}"
+
+
+def open_video_folder(final_video: str, topic: str):
+    """Abre la carpeta legible del video; si aún no se exportó (videos antiguos), lo exporta."""
+    folder = exporter.folder_for(topic or Path(final_video).parent.name[:8], os.path.getmtime(final_video))
+    if not folder.exists():
+        task_id = Path(final_video).parent.name
+        folder = exporter.export_task(task_id, [final_video], topic) or Path(final_video).parent
+    open_folder(str(folder))
+
+
+def folder_notice():
+    if st.session_state.get("folder_msg"):
+        st.warning(st.session_state.pop("folder_msg"))
+
+
 def start_ollama():
     result = key_check.start_ollama(ollama_root())
-    ollama_models.clear()
+    refresh_ollama()
     st.session_state["ollama_start_msg"] = result.message
 
 
@@ -246,7 +281,7 @@ def nav_panel():
                 keys = source_keys(provider)
                 if keys and f"check_{provider}" not in st.session_state:
                     # Una verificación por sesión de cada clave guardada.
-                    st.session_state[f"check_{provider}"] = key_check.CHECKS[provider](keys[0])
+                    st.session_state[f"check_{provider}"] = cached_key_check(provider, keys[0])
                 check = st.session_state.get(f"check_{provider}")
                 tag = "en uso" if provider == active else ""
                 if not keys:
@@ -462,8 +497,16 @@ def video_page():
             st.success("Video listo. Puedes sacarle la versión vertical o los shorts.")
             for path in task.get("videos") or []:
                 st.video(path)
-                md(f"<div class='sp-meta'>{esc(path)}</div>")
-            st.button("Sacar shorts de este video", on_click=go, args=("shorts",))
+            export_dir = task.get("export_dir")
+            if export_dir:
+                md(f"<div class='sp-meta'>Guardado en {esc(export_dir)}</div>")
+            b1, b2, _ = st.columns([1, 1, 2])
+            if export_dir:
+                b1.button("Abrir carpeta", key="open_task_folder", on_click=open_folder,
+                          args=(export_dir,), use_container_width=True)
+            b2.button("Sacar shorts", key="task_to_shorts", on_click=go, args=("shorts",),
+                      use_container_width=True)
+            folder_notice()
         elif state == const.TASK_STATE_FAILED:
             st.error(f"Falló en «{task.get('failed_stage', '?')}»: {task.get('error', '')}")
         else:
@@ -565,7 +608,10 @@ def shorts_page():
             st.progress(job.done / job.total if job.total else 0.02, job.message or "Preparando…")
         else:
             st.success(f"{len(job.outputs)} video(s) listos")
-            md(f"<div class='sp-meta'>{esc(job.output_dir)}</div>")
+            folder = job.export_dir or job.output_dir
+            md(f"<div class='sp-meta'>Guardados en {esc(folder)}</div>")
+            st.button("Abrir carpeta", key="open_shorts_folder", on_click=open_folder, args=(folder,))
+            folder_notice()
         cols = st.columns(5)
         for i, item in enumerate(job.outputs):
             with cols[i % 5]:
@@ -587,6 +633,13 @@ def pick_for_shorts(path: str):
 
 def library_page():
     page_head("TUS VIDEOS", "Biblioteca")
+    destination = exporter.output_dir()
+    h_l, h_r = st.columns([4, 1], vertical_alignment="center")
+    h_l.markdown(f"<div class='sp-meta'>Carpeta de destino · {esc(destination)}</div>", unsafe_allow_html=True)
+    if destination.exists():
+        h_r.button("Abrir carpeta", key="open_output_dir", on_click=open_folder, args=(str(destination),),
+                   use_container_width=True)
+    folder_notice()
     videos = shorts.list_task_videos(limit=60)
     if not videos:
         md("<div class='sp-empty'>Todavía no has generado videos. Empieza en <b>Video 16:9</b>.</div>")
@@ -598,8 +651,11 @@ def library_page():
                 st.video(item.final_video)
                 md(f"<div class='sp-clip-title'>{esc(item.topic or 'Sin título')}</div>"
                    f"<div class='sp-clip-meta'>{esc(item.label.split(' · ')[-1])}</div>")
-                st.button("Sacar shorts", key=f"lib_{i}", on_click=pick_for_shorts,
+                b1, b2 = st.columns(2)
+                b1.button("Sacar shorts", key=f"lib_{i}", on_click=pick_for_shorts,
                           args=(item.final_video,), use_container_width=True)
+                b2.button("Abrir carpeta", key=f"lib_open_{i}", on_click=open_video_folder,
+                          args=(item.final_video, item.topic), use_container_width=True)
 
 
 # ---------------------------------------------------------------------------
@@ -632,7 +688,46 @@ def _save_ollama():
     _persist({"llm_provider": "ollama",
               "ollama_base_url": st.session_state.get("set_ollama_url", "").strip(),
               "ollama_model_name": (st.session_state.get("set_ollama_model") or "").strip()})
-    ollama_models.clear()
+    refresh_ollama()
+
+
+def _save_output_dir():
+    raw = st.session_state.get("set_output_dir", "").strip()
+    try:
+        path = Path(raw).expanduser() if raw else exporter.default_output_dir()
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        st.session_state["folder_msg"] = f"No puedo usar esa carpeta: {exc}"
+        return
+    st.session_state["set_output_dir"] = str(path)
+    _persist({"output_dir": str(path)})
+
+
+def _pick_output_dir():
+    chosen = exporter.pick_folder(st.session_state.get("set_output_dir") or exporter.output_dir())
+    if chosen:
+        st.session_state["set_output_dir"] = chosen
+        _save_output_dir()
+
+
+def _open_output_dir():
+    path = exporter.output_dir()
+    path.mkdir(parents=True, exist_ok=True)
+    open_folder(str(path))
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_cache_size() -> int:
+    return exporter.cache_size()
+
+
+def _clear_cache():
+    if webui_task.is_busy():
+        st.session_state["cache_msg"] = "Espera a que termine el video para vaciar la caché."
+        return
+    freed = exporter.clear_cache()
+    cached_cache_size.clear()
+    st.session_state["cache_msg"] = f"Caché vaciada · {exporter.human_size(freed)} liberados"
 
 
 def _status_line(result, saved: bool) -> str:
@@ -663,7 +758,7 @@ def settings_page():
         # Verifica una vez por sesión las claves ya guardadas.
         if f"check_{provider}" not in st.session_state:
             st.session_state[f"check_{provider}"] = (
-                key_check.CHECKS[provider](source_keys(provider)[0]) if source_keys(provider) else None)
+                cached_key_check(provider, source_keys(provider)[0]) if source_keys(provider) else None)
 
     c1, c2 = st.columns(2, gap="large")
     with c1:
@@ -681,7 +776,7 @@ def settings_page():
             else:
                 st.text_input("Modelo", key="set_ollama_model", on_change=_save_ollama,
                               placeholder="llama3.1:8b")
-            result = key_check.check_ollama(ollama_root(st.session_state["set_ollama_url"]),
+            result = ollama_status(ollama_root(st.session_state["set_ollama_url"]),
                                             st.session_state["set_ollama_model"])
             md(f"<div class='sp-meta'><span class='sp-dot {'ok' if result.ok else 'off'}'></span>"
                f"{esc(result.message)}</div>")
@@ -689,7 +784,7 @@ def settings_page():
                 b1, b2 = st.columns(2)
                 b1.button("Iniciar Ollama", key="start_ollama", type="primary", on_click=start_ollama,
                           use_container_width=True)
-                b2.button("Volver a comprobar", key="recheck_ollama", on_click=ollama_models.clear,
+                b2.button("Volver a comprobar", key="recheck_ollama", on_click=refresh_ollama,
                           use_container_width=True)
             if st.session_state.get("ollama_start_msg"):
                 md(f"<div class='sp-meta'>{esc(st.session_state.pop('ollama_start_msg'))}</div>")
@@ -720,6 +815,28 @@ def settings_page():
                 if source_keys(provider):
                     s_r.button("Verificar", key=f"verify_{provider}", on_click=_verify_key,
                                args=(provider,), use_container_width=True)
+
+        with st.container(border=True, key="card_9"):
+            md("<div class='sp-card-title'>Carpeta y almacenamiento<span class='meta'>en tu equipo</span></div>")
+            st.session_state.setdefault("set_output_dir", str(exporter.output_dir()))
+            st.text_input("Carpeta de destino de tus videos", key="set_output_dir", on_change=_save_output_dir,
+                          help="Aquí se guardan los videos terminados y sus shorts, con nombres legibles.")
+            f1, f2 = st.columns(2)
+            f1.button("Elegir carpeta…", key="pick_output_dir", on_click=_pick_output_dir,
+                      use_container_width=True)
+            f2.button("Abrir carpeta", key="open_output_dir_settings", on_click=_open_output_dir,
+                      use_container_width=True)
+            folder_notice()
+            md("<div class='sp-meta' style='margin-top:6px'>Caché de clips descargados y temporales · "
+               f"{esc(exporter.human_size(cached_cache_size()))}</div>")
+            busy = webui_task.is_busy()
+            with st.popover("Vaciar caché", disabled=busy, use_container_width=True,
+                            help="No disponible mientras se genera un video." if busy else None):
+                st.write("Se borrarán los clips descargados y los archivos temporales. "
+                         "Tus videos terminados no se tocan. Los clips se vuelven a descargar si hacen falta.")
+                st.button("Sí, vaciar caché", key="confirm_clear_cache", type="primary", on_click=_clear_cache)
+            if st.session_state.get("cache_msg"):
+                md(f"<div class='sp-meta'><span class='sp-dot ok'></span>{esc(st.session_state.pop('cache_msg'))}</div>")
 
 
 # ---------------------------------------------------------------------------

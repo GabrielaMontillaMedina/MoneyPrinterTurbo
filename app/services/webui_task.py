@@ -11,6 +11,7 @@ from app.config import config
 from app.controllers.manager.memory_manager import InMemoryTaskManager
 from app.models import const
 from app.models.schema import VideoParams
+from app.services import exporter
 from app.services import state as sm
 from app.services import task as tm
 from app.utils.logging_utils import (
@@ -32,6 +33,12 @@ _MAX_LOG_TASKS = 20
 _MAX_LOG_RECORDS_PER_TASK = 1000
 _submission_lock = threading.RLock()
 _active_submissions: dict[str, str] = {}
+
+
+def is_busy() -> bool:
+    """True mientras haya un video en cola o generándose."""
+    with _submission_lock:
+        return bool(_active_submissions)
 
 
 def _submission_signature(params, preview):
@@ -95,7 +102,15 @@ def _run_generation(
 
         # 生成期间持有配置锁，防止中途修改 Provider 或语音配置。
         with config.runtime_config_lock():
-            return tm.start(task_id=task_id, params=params, voice_preview=voice_preview)
+            result = tm.start(task_id=task_id, params=params, voice_preview=voice_preview)
+        if isinstance(result, dict) and result.get("videos"):
+            # Copia legible en la carpeta de destino del usuario; un fallo aquí no
+            # invalida el video, que sigue en storage/tasks.
+            export_dir = exporter.export_task(task_id, result["videos"], params.video_subject)
+            if export_dir:
+                sm.state.update_task(task_id, export_dir=export_dir)
+                result["export_dir"] = export_dir
+        return result
     except Exception as exc:
         # 任何后台线程异常都必须留下终态，不能让界面永久显示“生成中”。
         error = f"{type(exc).__name__}: {exc}"

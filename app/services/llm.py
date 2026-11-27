@@ -262,8 +262,7 @@ def _generate_response(
         # 值保存；Registry 仍负责模型和必填规则，运行环境差异在这里解析。
         if llm_provider == "ollama":
             api_key = "ollama"
-            if not base_url:
-                base_url = config.get_default_ollama_base_url()
+            base_url = config.prefer_ipv4_loopback(base_url) or config.get_default_ollama_base_url()
 
         extra_values = {
             field.config_suffix: _resolve_provider_field_value(
