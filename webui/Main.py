@@ -205,6 +205,12 @@ def go(section: str):
     st.session_state["section"] = section
 
 
+def start_ollama():
+    result = key_check.start_ollama(ollama_root())
+    ollama_models.clear()
+    st.session_state["ollama_start_msg"] = result.message
+
+
 # Estado inicial: sección y borrador guardado.
 st.session_state.setdefault("section", "video")
 if "draft_loaded" not in st.session_state:
@@ -229,28 +235,43 @@ def nav_panel():
             models = ollama_models(ollama_root())
             model_name = config.app.get("ollama_model_name", "")
             if models is None:
-                ollama = ("off", "Ollama no responde")
-            elif not model_name:
-                ollama = ("warn", "Ollama sin modelo")
+                ollama = ("off", "No responde", "")
+            elif not model_name or model_name not in models:
+                ollama = ("warn", "Elige un modelo", "")
             else:
-                ollama = ("ok", f"Ollama · {model_name}")
-            source = config.app.get("video_source", "pexels")
-            name = FREE_SOURCES.get(source, source)
-            if source_keys(source) and f"check_{source}" not in st.session_state:
-                # Una verificación por sesión de la fuente activa.
-                st.session_state[f"check_{source}"] = key_check.CHECKS[source](source_keys(source)[0])
-            check = st.session_state.get(f"check_{source}")
-            if not source_keys(source):
-                clips = ("off", f"{name} sin clave")
-            elif check is None:
-                clips = ("warn", f"{name} · clave guardada")
-            elif check.ok:
-                clips = ("ok", f"{name} verificado")
-            else:
-                clips = ("off", f"{name}: clave no válida")
-            md("<div class='sp-status'>" + "".join(
-                f"<div><span class='sp-dot {dot}'></span>{esc(text)}</div>"
-                for dot, text in (ollama, clips, ("ok", "Edge TTS · gratis"))) + "</div>")
+                ollama = ("ok", model_name, "")
+            active = config.app.get("video_source", "pexels")
+            clip_rows = []
+            for provider, name in FREE_SOURCES.items():
+                keys = source_keys(provider)
+                if keys and f"check_{provider}" not in st.session_state:
+                    # Una verificación por sesión de cada clave guardada.
+                    st.session_state[f"check_{provider}"] = key_check.CHECKS[provider](keys[0])
+                check = st.session_state.get(f"check_{provider}")
+                tag = "en uso" if provider == active else ""
+                if not keys:
+                    clip_rows.append(("off", f"{name} · sin clave", tag))
+                elif check is None:
+                    clip_rows.append(("warn", f"{name} · sin verificar", tag))
+                elif check.ok:
+                    clip_rows.append(("ok", f"{name} · válida", tag))
+                else:
+                    clip_rows.append(("off", f"{name} · no válida", tag))
+
+            def rows(items):
+                return "".join(
+                    f"<div class='row'><span><span class='sp-dot {dot}'></span>{esc(text)}</span>"
+                    + (f"<span class='sp-tag'>{esc(tag)}</span>" if tag else "") + "</div>"
+                    for dot, text, tag in items)
+
+            md("<div class='sp-status'>"
+               "<div class='group'>IA LOCAL</div>" + rows([(ollama[0], f"Ollama · {ollama[1]}", "")])
+               + "<div class='group'>CLIPS</div>" + rows(clip_rows)
+               + "<div class='group'>VOZ</div>" + rows([("ok", "Edge TTS · gratis", "")])
+               + "</div>")
+            if models is None:
+                st.button("Iniciar Ollama", key="nav_start_ollama", on_click=start_ollama,
+                          use_container_width=True)
 
 
 # ---------------------------------------------------------------------------
@@ -665,7 +686,13 @@ def settings_page():
             md(f"<div class='sp-meta'><span class='sp-dot {'ok' if result.ok else 'off'}'></span>"
                f"{esc(result.message)}</div>")
             if not result.ok:
-                st.button("Volver a comprobar", key="recheck_ollama", on_click=ollama_models.clear)
+                b1, b2 = st.columns(2)
+                b1.button("Iniciar Ollama", key="start_ollama", type="primary", on_click=start_ollama,
+                          use_container_width=True)
+                b2.button("Volver a comprobar", key="recheck_ollama", on_click=ollama_models.clear,
+                          use_container_width=True)
+            if st.session_state.get("ollama_start_msg"):
+                md(f"<div class='sp-meta'>{esc(st.session_state.pop('ollama_start_msg'))}</div>")
 
         with st.container(border=True, key="card_7"):
             md("<div class='sp-card-title'>Voz y subtítulos</div>")

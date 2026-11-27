@@ -7,6 +7,10 @@ clave que funcionará al generar. Nunca se registra ni se devuelve la clave.
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+import time
 from dataclasses import dataclass
 from urllib.parse import urlencode
 
@@ -88,6 +92,40 @@ def check_coverr(key: str) -> CheckResult:
 
 
 CHECKS = {"pexels": check_pexels, "pixabay": check_pixabay, "coverr": check_coverr}
+
+
+def _ollama_executable() -> str | None:
+    found = shutil.which("ollama")
+    if found:
+        return found
+    candidates = [
+        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Ollama\ollama.exe"),
+        "/usr/local/bin/ollama",
+        "/opt/homebrew/bin/ollama",
+        "/Applications/Ollama.app/Contents/Resources/ollama",
+    ]
+    return next((c for c in candidates if os.path.isfile(c)), None)
+
+
+def start_ollama(root: str, wait_seconds: float = 12.0) -> CheckResult:
+    """Arranca «ollama serve» en segundo plano (sin ventana) y espera a que responda."""
+    if check_ollama(root, "").ok:
+        return CheckResult(True, "Ollama ya estaba en marcha")
+    executable = _ollama_executable()
+    if not executable:
+        return CheckResult(False, "No encuentro Ollama instalado. Descárgalo de ollama.com.")
+    flags = 0
+    if os.name == "nt":
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    subprocess.Popen([executable, "serve"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, creationflags=flags,
+                     start_new_session=os.name != "nt", close_fds=True)
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        time.sleep(0.6)
+        if check_ollama(root, "").ok or "no tiene modelos" in check_ollama(root, "").message:
+            return CheckResult(True, "Ollama iniciado")
+    return CheckResult(False, "Ollama no arrancó a tiempo. Ábrelo desde el menú Inicio.")
 
 
 def check_ollama(root: str, model: str) -> CheckResult:
