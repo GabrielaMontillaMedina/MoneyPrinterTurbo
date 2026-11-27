@@ -197,6 +197,15 @@ LLM_PROVIDER_REGISTRY = (
         requires_api_key=False,
         show_api_key=False,
     ),
+    # Groq: plan gratuito (con límites por minuto/día), muy rápido. La clave se lee de
+    # groq_api_key en config.toml o de GROQ_API_KEY en el entorno / .env.
+    LLMProviderSpec(
+        "groq",
+        "Groq",
+        api_key_url="https://console.groq.com/keys",
+        default_model="llama-3.3-70b-versatile",
+        default_base_url="https://api.groq.com/openai/v1",
+    ),
 )
 
 LLM_PROVIDERS = {provider.provider_id: provider for provider in LLM_PROVIDER_REGISTRY}

@@ -4,6 +4,7 @@ import json
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from loguru import logger
 
@@ -104,13 +105,28 @@ def _terms_by_chunk(task_id: str, params: VideoParams) -> list[str]:
     from app.services import llm
 
     chunks = split_for_terms(params.video_script)
-    terms: list[str] = []
-    for index, chunk in enumerate(chunks, start=1):
-        _publish(task_id, "terms", 1 + 4 * (index - 1) / max(len(chunks), 1), f"tramo {index} de {len(chunks)}")
+    total = max(len(chunks), 1)
+    # En la nube (Groq) varios tramos a la vez; Ollama local, de uno en uno (una sola GPU).
+    workers = 3 if str(config.app.get("llm_provider", "")).lower() == "groq" else 1
+    results: list[list[str]] = [[] for _ in chunks]
+    done = 0
+    _publish(task_id, "terms", 1, f"tramo 0 de {len(chunks)}")
+
+    def work(index: int) -> list[str]:
         try:
-            terms += llm.generate_terms(params.video_subject, chunk, amount=3, match_script_order=True)
+            return llm.generate_terms_resilient(params.video_subject, chunks[index], amount=3,
+                                                match_script_order=True)
         except Exception as exc:  # un tramo sin referencias no detiene el video
-            logger.warning(f"no se pudieron sacar referencias del tramo {index}: {exc}")
+            logger.warning(f"no se pudieron sacar referencias del tramo {index + 1}: {exc}")
+            return []
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(work, i): i for i in range(len(chunks))}
+        for future in as_completed(futures):
+            results[futures[future]] = future.result()
+            done += 1
+            _publish(task_id, "terms", 1 + 4 * done / total, f"tramo {done} de {len(chunks)}")
+    terms = [t for group in results for t in group]          # mantiene el orden del guion
     unique = list(dict.fromkeys(t.strip() for t in terms if t and t.strip()))
     sm.state.update_task(task_id, chunk_terms=unique)
     return unique

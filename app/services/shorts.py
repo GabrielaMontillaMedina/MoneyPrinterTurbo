@@ -204,7 +204,7 @@ def ai_segments(
         f"{listing}"
     )
     try:
-        response = llm._generate_response(prompt)
+        response = llm.generate_response_with_fallback(prompt)
     except Exception as exc:  # el selector por IA es opcional
         logger.warning(f"selección de shorts con IA falló: {exc}")
         return []

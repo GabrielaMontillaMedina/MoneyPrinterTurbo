@@ -93,6 +93,44 @@ def check_coverr(key: str) -> CheckResult:
 
 CHECKS = {"pexels": check_pexels, "pixabay": check_pixabay, "coverr": check_coverr}
 
+# Modelos de Groq que no sirven para escribir texto (voz, moderación…).
+_GROQ_NON_CHAT = ("whisper", "guard", "tts", "playai", "distil", "prompt-guard")
+
+
+def groq_keys() -> list[str]:
+    """Claves de Groq (varias separadas por comas): las de Ajustes o GROQ_API_KEY del entorno / .env.
+
+    Varias claves sirven de RESPALDO (si una se revoca o falla, se usa la siguiente); las de una
+    misma cuenta comparten el mismo límite gratuito.
+    """
+    raw = str(config.app.get("groq_api_key", "") or os.environ.get("GROQ_API_KEY", ""))
+    return list(dict.fromkeys(k.strip() for k in raw.replace("\n", ",").split(",") if k.strip()))
+
+
+def groq_key() -> str:
+    keys = groq_keys()
+    return keys[0] if keys else ""
+
+
+def check_groq(key: str) -> tuple[CheckResult, list[str]]:
+    """Verifica la clave y devuelve los modelos de texto disponibles."""
+    if not key:
+        return CheckResult(False, "Falta la clave"), []
+    try:
+        r = _get("https://api.groq.com/openai/v1/models", {"Authorization": f"Bearer {key}"})
+    except requests.RequestException as exc:
+        return _network_error(exc), []
+    if r.status_code in (401, 403):
+        return CheckResult(False, "Groq rechazó la clave"), []
+    if r.status_code != 200:
+        return CheckResult(False, f"Respuesta inesperada de Groq ({r.status_code})"), []
+    try:
+        ids = [m.get("id", "") for m in r.json().get("data", []) if m.get("active", True)]
+    except ValueError:
+        ids = []
+    models = sorted(i for i in ids if i and not any(t in i.lower() for t in _GROQ_NON_CHAT))
+    return CheckResult(True, f"Clave válida · {len(models)} modelos"), models
+
 
 def _ollama_executable() -> str | None:
     found = shutil.which("ollama")

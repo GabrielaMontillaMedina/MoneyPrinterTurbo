@@ -598,6 +598,34 @@ def save_config():
                 os.remove(temp_path)
 
 
+def load_env_file(path: str | None = None) -> list[str]:
+    """
+    Lee un .env (KEY=VALUE por línea) de la carpeta del proyecto y lo pasa al entorno.
+
+    Las variables que ya existen en el entorno no se pisan. Devuelve los nombres
+    cargados (nunca los valores). El .env está en .gitignore: es el sitio para claves.
+    """
+    env_path = path or os.path.join(root_dir, ".env")
+    loaded = []
+    try:
+        with open(env_path, encoding="utf-8-sig") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return loaded
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip().removeprefix("export ").strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+            loaded.append(key)
+    return loaded
+
+
+load_env_file()
 _cfg = load_config()
 diagnostics = _SynchronizedConfig(_cfg.get("diagnostics", {}))
 app = _SynchronizedConfig(_cfg.get("app", {}))

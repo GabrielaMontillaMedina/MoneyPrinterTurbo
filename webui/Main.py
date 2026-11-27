@@ -121,6 +121,11 @@ def ollama_status(root: str, model: str):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
+def cached_groq_check(key: str):
+    return key_check.check_groq(key)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
 def cached_key_check(provider: str, key: str):
     """Verificación de una clave guardada; se repite como mucho una vez por hora."""
     return key_check.CHECKS[provider](key)
@@ -238,7 +243,10 @@ def source_keys(source: str) -> list[str]:
 
 def missing_requirements() -> list[str]:
     problems = []
-    if config.app.get("llm_provider") != "ollama" or not config.app.get("ollama_model_name"):
+    if config.app.get("llm_provider") == "groq":
+        if not key_check.groq_key():
+            problems.append("Añade tu clave gratuita de Groq en **Ajustes** (o elige Ollama).")
+    elif not config.app.get("ollama_model_name"):
         problems.append("Elige un modelo de Ollama en **Ajustes**.")
     source = config.app.get("video_source", "pexels")
     if source not in FREE_SOURCES:
@@ -451,6 +459,16 @@ def nav_panel():
                 ollama = ("warn", "Elige un modelo", "")
             else:
                 ollama = ("ok", model_name, "")
+            if config.app.get("llm_provider") == "groq":
+                gkey = key_check.groq_key()
+                gres = next((r for r, _ in (cached_groq_check(k) for k in key_check.groq_keys()) if r.ok),
+                            cached_groq_check(gkey)[0] if gkey else None)
+                gmodel = config.app.get("groq_model_name") or "llama-3.3-70b-versatile"
+                groq_row = (("ok", f"Groq · {gmodel}", "en uso") if gres and gres.ok else
+                            ("off", "Groq · clave no válida" if gkey else "Groq · sin clave", "en uso"))
+                ai_rows = [groq_row, (ollama[0], f"Ollama · {ollama[1]}", "respaldo")]
+            else:
+                ai_rows = [(ollama[0], f"Ollama · {ollama[1]}", "en uso")]
             active = config.app.get("video_source", "pexels")
             clip_rows = []
             for provider, name in FREE_SOURCES.items():
@@ -476,7 +494,7 @@ def nav_panel():
                     for dot, text, tag in items)
 
             md("<div class='sp-status'>"
-               "<div class='group'>IA LOCAL</div>" + rows([(ollama[0], f"Ollama · {ollama[1]}", "")])
+               "<div class='group'>IA</div>" + rows(ai_rows)
                + "<div class='group'>CLIPS</div>" + rows(clip_rows)
                + "<div class='group'>VOZ</div>" + rows([("ok", "Edge TTS · gratis", "")])
                + "</div>")
@@ -521,7 +539,7 @@ def video_page():
                                   use_container_width=True):
                         with st.spinner("Ollama está escribiendo…"):
                             try:
-                                st.session_state["script"] = llm.generate_script(
+                                st.session_state["script"] = llm.generate_script_with_fallback(
                                     video_subject=subject, paragraph_number=paragraphs,
                                     language=SCRIPT_LANGUAGE.get(st.session_state.get("voice_lang_pick", ""), ""))
                             except Exception as exc:
@@ -897,10 +915,14 @@ def _verify_key(provider: str):
 
 
 def _save_ollama():
-    _persist({"llm_provider": "ollama",
-              "ollama_base_url": st.session_state.get("set_ollama_url", "").strip(),
+    _persist({"ollama_base_url": st.session_state.get("set_ollama_url", "").strip(),
               "ollama_model_name": (st.session_state.get("set_ollama_model") or "").strip()})
     refresh_ollama()
+
+
+def _save_groq_key():
+    _persist({"groq_api_key": st.session_state.get("set_groq_key", "").strip()})
+    cached_groq_check.clear()
 
 
 def _save_modal_code():
@@ -990,8 +1012,45 @@ def settings_page():
 
     c1, c2 = st.columns(2, gap="large")
     with c1:
+        with st.container(border=True, key="card_11"):
+            md("<div class='sp-card-title'>IA para referencias, guiones y shorts<span class='meta'>gratis</span></div>")
+            current_llm = config.app.get("llm_provider", "ollama")
+            st.session_state.setdefault("set_llm", current_llm if current_llm in ("groq", "ollama") else "ollama")
+            st.radio("Proveedor", ["groq", "ollama"], key="set_llm", horizontal=True,
+                     format_func={"groq": "Groq · nube, muy rápido", "ollama": "Ollama · en tu PC"}.get,
+                     on_change=lambda: (_persist({"llm_provider": st.session_state["set_llm"]}),
+                                        cached_groq_check.clear()))
+            if st.session_state["set_llm"] == "groq":
+                env_key = os.environ.get("GROQ_API_KEY", "").strip()
+                st.session_state.setdefault("set_groq_key", config.app.get("groq_api_key", ""))
+                st.text_input("Claves de Groq", key="set_groq_key", type="password", on_change=_save_groq_key,
+                              placeholder="usando GROQ_API_KEY de tu .env" if env_key else "gsk_…, gsk_…",
+                              help="Gratis en console.groq.com/keys. Puedes poner varias separadas por comas: "
+                                   "si una falla se usa la siguiente (las de una misma cuenta comparten límite). "
+                                   "Se guardan solo en tu equipo (config.toml), o en el .env como GROQ_API_KEY=…")
+                gkeys = key_check.groq_keys()
+                checks = [cached_groq_check(k) for k in gkeys]
+                gmodels = next((models for res, models in checks if res.ok), [])
+                if not gkeys:
+                    md("<div class='sp-meta'><span class='sp-dot off'></span>Sin clave</div>")
+                else:
+                    origin = " · desde .env" if not config.app.get("groq_api_key") and env_key else ""
+                    for n, (res, _) in enumerate(checks, start=1):
+                        label = f"Clave {n}" if len(checks) > 1 else "Clave"
+                        md(f"<div class='sp-meta'><span class='sp-dot {'ok' if res.ok else 'off'}'></span>"
+                           f"{esc(label + ' · ' + res.message + origin)}</div>")
+                if gmodels:
+                    wanted = config.app.get("groq_model_name") or "llama-3.3-70b-versatile"
+                    st.session_state.setdefault("set_groq_model", wanted if wanted in gmodels else gmodels[0])
+                    if st.session_state["set_groq_model"] not in gmodels:
+                        st.session_state["set_groq_model"] = gmodels[0]
+                    st.selectbox("Modelo", gmodels, key="set_groq_model",
+                                 help="llama-3.3-70b-versatile: mejor calidad · llama-3.1-8b-instant: el más rápido",
+                                 on_change=lambda: _persist({"groq_model_name": st.session_state["set_groq_model"]}))
+                md("<div class='sp-meta'>Si Groq falla o llega a su límite gratuito, se usa Ollama automáticamente.</div>")
+
         with st.container(border=True, key="card_6"):
-            md("<div class='sp-card-title'>Ollama<span class='meta'>guion · referencias · shorts</span></div>")
+            md("<div class='sp-card-title'>Ollama<span class='meta'>local · respaldo</span></div>")
             st.text_input("URL", key="set_ollama_url", on_change=_save_ollama,
                           placeholder=config.get_default_ollama_base_url())
             models = ollama_models(ollama_root(st.session_state["set_ollama_url"])) or []

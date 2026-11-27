@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import re
 import unicodedata
 from contextlib import contextmanager
@@ -238,7 +239,8 @@ def _generate_response(
             raise ValueError(f"{llm_provider}: unsupported llm provider")
 
         logger.info(f"llm provider: {llm_provider}")
-        api_key = runtime_app_config.get(provider.config_key("api_key"), "")
+        api_key = runtime_app_config.get(provider.config_key("api_key"), "") or os.environ.get(
+            f"{llm_provider.upper()}_API_KEY", "")
         configured_model = runtime_app_config.get(provider.config_key("model_name"), "")
         model_name = provider.resolve_model_name(configured_model)
         if configured_model and model_name != configured_model:
@@ -1006,3 +1008,71 @@ if __name__ == "__main__":
     )
     print("######################")
     print(search_terms)
+
+
+# ---------------------------------------------------------------------------
+# Respaldo local: si el proveedor en la nube (p. ej. Groq) falla o llega a su
+# límite gratuito, la misma petición se repite con Ollama en este equipo.
+# ---------------------------------------------------------------------------
+
+def ollama_fallback_config(app_config=None):
+    """Copia de la configuración con Ollama como proveedor; None si ya es Ollama."""
+    base = dict(app_config if app_config is not None else config.app)
+    if str(base.get("llm_provider", DEFAULT_LLM_PROVIDER_ID)).lower() == "ollama":
+        return None
+    base["llm_provider"] = "ollama"
+    return base
+
+
+def generate_terms_with_fallback(video_subject, video_script, amount=5, match_script_order=False):
+    terms = generate_terms(video_subject, video_script, amount=amount, match_script_order=match_script_order)
+    fallback = None if terms else ollama_fallback_config()
+    if fallback:
+        logger.warning("cloud LLM gave no search terms; retrying with local Ollama")
+        terms = generate_terms(video_subject, video_script, amount=amount,
+                               match_script_order=match_script_order, app_config=fallback)
+    return terms
+
+
+def generate_response_with_fallback(prompt: str) -> str:
+    response = _generate_response(prompt)
+    fallback = ollama_fallback_config() if str(response).startswith("Error:") else None
+    if fallback:
+        logger.warning("cloud LLM failed; retrying with local Ollama")
+        response = _generate_response(prompt, app_config=fallback)
+    return response
+
+
+def generate_script_with_fallback(**kwargs) -> str:
+    script = generate_script(**kwargs)
+    fallback = ollama_fallback_config() if (not script or str(script).startswith("Error:")) else None
+    if fallback:
+        logger.warning("cloud LLM failed to write the script; retrying with local Ollama")
+        script = generate_script(**kwargs, app_config=fallback)
+    return script
+
+
+def _groq_key_configs(app_config=None) -> list:
+    """Una configuración por clave de Groq (respaldo entre claves); [] si el proveedor no es Groq."""
+    from app.services import key_check
+
+    base = dict(app_config if app_config is not None else config.app)
+    if str(base.get("llm_provider", "")).lower() != "groq":
+        return []
+    return [dict(base, groq_api_key=key) for key in key_check.groq_keys()]
+
+
+def generate_terms_resilient(video_subject, video_script, amount=5, match_script_order=False):
+    """Prueba cada clave de Groq y, si ninguna responde, Ollama."""
+    for cfg in _groq_key_configs()[:3]:
+        terms = generate_terms(video_subject, video_script, amount=amount,
+                               match_script_order=match_script_order, app_config=cfg)
+        if terms:
+            return terms
+        logger.warning("Groq key gave no terms; trying the next key / local Ollama")
+    if _groq_key_configs():
+        fallback = ollama_fallback_config()
+        return generate_terms(video_subject, video_script, amount=amount,
+                              match_script_order=match_script_order, app_config=fallback)
+    return generate_terms_with_fallback(video_subject, video_script, amount=amount,
+                                        match_script_order=match_script_order)
