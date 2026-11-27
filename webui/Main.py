@@ -13,6 +13,7 @@ Ejecutar:  Splicer.bat   (o: streamlit run webui/Main.py)
 import html
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -57,8 +58,19 @@ PIPELINE = [
     ("Render", {"rendering"}),
 ]
 POSITIONS = {"bottom": "Abajo", "center": "Centro", "top": "Arriba"}
-LANGS = {"es-": "Español", "en-": "Inglés", "pt-": "Portugués", "fr-": "Francés",
-         "it-": "Italiano", "de-": "Alemán", "todos": "Todos los idiomas"}
+LANGS = {"es-": "Español", "en-": "Inglés", "fr-": "Francés", "de-": "Alemán", "ko-": "Coreano",
+         "pt-": "Portugués", "it-": "Italiano", "ja-": "Japonés", "zh-": "Chino",
+         "todos": "Todos los idiomas"}
+# Voz por defecto de cada idioma (Edge TTS, gratis).
+PREFERRED_VOICE = {"es-": "es-MX-Jorge", "en-": "en-US-Andrew", "fr-": "fr-FR-Henri", "de-": "de-DE-Conrad",
+                   "ko-": "ko-KR-InJoon", "pt-": "pt-BR-Antonio", "it-": "it-IT-Diego",
+                   "ja-": "ja-JP-Keita", "zh-": "zh-CN-Yunxi"}
+# Fuente de subtítulos que tiene los caracteres de cada idioma.
+FONT_FOR_LANG = {"ja-": "MicrosoftYaHeiBold.ttc", "zh-": "MicrosoftYaHeiBold.ttc", "ko-": "malgunbd.ttf"}
+DEFAULT_FONT = "BeVietnamPro-Bold.ttf"
+# Idioma que se pide a Ollama al escribir el guion.
+SCRIPT_LANGUAGE = {"es-": "Spanish", "en-": "English", "fr-": "French", "de-": "German", "ko-": "Korean",
+                   "pt-": "Portuguese", "it-": "Italian", "ja-": "Japanese", "zh-": "Chinese"}
 DRAFT_FILE = os.path.join(utils.storage_dir("drafts", create=True), "borrador.json")
 
 
@@ -154,6 +166,21 @@ def missing_requirements() -> list[str]:
     elif not source_keys(source):
         problems.append(f"Añade tu clave gratuita de {FREE_SOURCES[source]} en **Ajustes**.")
     return problems
+
+
+def ensure_font(name: str) -> bool:
+    """Copia una fuente del sistema (p. ej. Malgun Gothic para coreano) a la carpeta de fuentes."""
+    target = os.path.join(utils.font_dir(), name)
+    if os.path.isfile(target):
+        return True
+    system = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", name)
+    if not os.path.isfile(system):
+        return False
+    try:
+        shutil.copy2(system, target)
+        return True
+    except OSError:
+        return False
 
 
 def eyebrow(text: str):
@@ -336,14 +363,18 @@ def video_page():
             if mode == "Escribir con IA":
                 with st.container(key="aiopts"):
                     a_l, a_r = st.columns([3, 2], vertical_alignment="bottom")
-                    paragraphs = a_l.slider("Longitud (párrafos)", 1, 10, 6,
-                                            help="Para videos de 15–20 min es mejor pegar tu guion.")
+                    with a_l:
+                        value_row("Longitud", f"{st.session_state.get('paragraphs', 6)} párrafos")
+                        paragraphs = st.slider("Longitud (párrafos)", 1, 10, 6, key="paragraphs",
+                                               label_visibility="collapsed",
+                                               help="Para videos de 15–20 min es mejor pegar tu guion.")
                     if a_r.button("Escribir con Ollama", disabled=not subject,
                                   use_container_width=True):
                         with st.spinner("Ollama está escribiendo…"):
                             try:
                                 st.session_state["script"] = llm.generate_script(
-                                    video_subject=subject, paragraph_number=paragraphs)
+                                    video_subject=subject, paragraph_number=paragraphs,
+                                    language=SCRIPT_LANGUAGE.get(st.session_state.get("voice_lang_pick", ""), ""))
                             except Exception as exc:
                                 st.error(f"No se pudo generar el guion: {exc}")
             with st.container(key="scriptbody"):
@@ -380,12 +411,18 @@ def video_page():
             t_l, t_r = st.columns([3, 2], vertical_alignment="center")
             t_l.markdown("<div class='sp-card-title'>Voz</div>", unsafe_allow_html=True)
             listen = t_r.button("▶ Escuchar", key="listen", use_container_width=True)
-            lang = config.ui.get("voice_lang", "es-")
+            saved_lang = config.ui.get("voice_lang", "es-")
+            st.session_state.setdefault("voice_lang_pick", saved_lang if saved_lang in LANGS else "es-")
+            lang = st.selectbox("Idioma", list(LANGS), format_func=LANGS.get, key="voice_lang_pick",
+                                on_change=lambda: save_settings(
+                                    "ui", {"voice_lang": st.session_state["voice_lang_pick"]}))
             voices = edge_voices()
             filtered = [v for v in voices if lang == "todos" or v.startswith(lang)] or voices
-            default_voice = next((i for i, v in enumerate(filtered) if "es-MX-Jorge" in v), 0)
+            preferred = PREFERRED_VOICE.get(lang, "")
+            default_voice = next((i for i, v in enumerate(filtered) if preferred and v.startswith(preferred)), 0)
+            md(f"<div class='sp-row'><span>Voz</span><span class='v'>{len(filtered)} disponibles</span></div>")
             voice_name = st.selectbox("Voz", filtered, index=default_voice, format_func=voice_label,
-                                      label_visibility="collapsed")
+                                      key=f"voice_{lang}", label_visibility="collapsed")
             value_row("Velocidad", f"{st.session_state.get('rate', 1.0):.2f}×")
             voice_rate = st.slider("Velocidad", 0.8, 1.4, 1.0, 0.05, key="rate",
                                    label_visibility="collapsed")
@@ -424,10 +461,17 @@ def video_page():
 
         with st.expander("Estilo de subtítulos"):
             subtitles_on = st.toggle("Mostrar subtítulos", value=True, key="subs_on")
+            wanted = FONT_FOR_LANG.get(lang, DEFAULT_FONT)
+            font_ok = ensure_font(wanted)
             fonts = sorted(f for f in os.listdir(utils.font_dir()) if f.endswith((".ttf", ".ttc")))
             c1, c2 = st.columns(2)
-            font_name = c1.selectbox("Fuente", fonts, index=fonts.index("BeVietnamPro-Bold.ttf")
-                                     if "BeVietnamPro-Bold.ttf" in fonts else 0, disabled=not subtitles_on)
+            default_font = wanted if wanted in fonts else DEFAULT_FONT
+            font_name = c1.selectbox("Fuente", fonts, index=fonts.index(default_font) if default_font in fonts else 0,
+                                     key=f"font_{lang}", disabled=not subtitles_on,
+                                     help="Se elige sola según el idioma de la voz.")
+            if not font_ok:
+                st.caption(f"No encuentro una fuente con caracteres de {LANGS.get(lang, lang)}: "
+                           "los subtítulos podrían verse como cuadros.")
             position = c2.selectbox("Posición", list(POSITIONS), format_func=POSITIONS.get,
                                     key="sub_position", disabled=not subtitles_on)
             c1, c2, c3 = st.columns(3)
@@ -436,7 +480,9 @@ def video_page():
             stroke_color = c3.color_picker("Borde", "#000000", key="sub_stroke", disabled=not subtitles_on)
 
         with st.expander("Avanzado"):
-            clip_seconds = st.slider("Duración máxima por clip (s)", 3, 15, 6,
+            value_row("Duración máxima por clip", f"{st.session_state.get('clip_seconds', 6)} s")
+            clip_seconds = st.slider("Duración máxima por clip (s)", 3, 15, 6, key="clip_seconds",
+                                     label_visibility="collapsed",
                                      help="Clips más cortos = más ritmo. En videos largos, 5–8 s.")
             ai_terms = st.toggle("Referencias por tramo del guion (recomendado en videos largos)",
                                  value=True)

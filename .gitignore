@@ -46,3 +46,6 @@ htmlcov/
 
 # Claude Code 订阅令牌（docker compose 自动读取），禁止提交
 .env
+
+# Fuentes del sistema copiadas por Splicer (licencia de Windows, no redistribuir)
+/resource/fonts/malgun*.ttf
