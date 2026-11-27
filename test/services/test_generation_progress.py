@@ -30,39 +30,6 @@ def isolated_jobs(monkeypatch):
     return store
 
 
-def test_simultaneous_identical_submissions_start_only_one_real_worker(isolated_jobs, monkeypatch):
-    entered, release = threading.Event(), threading.Event()
-    calls = []
-
-    def generate(task_id, **kwargs):
-        calls.append(task_id)
-        entered.set()
-        assert release.wait(10)
-        isolated_jobs.update_task(task_id, state=const.TASK_STATE_COMPLETE, progress=100)
-
-    monkeypatch.setattr(webui_task.tm, "start", generate)
-    params = VideoParams(video_subject="same content")
-    try:
-        with ThreadPoolExecutor(2) as pool:
-            results = list(pool.map(
-                lambda task_id: webui_task.submit_generation(task_id, params, capture_logs=False),
-                ["first-click", "second-click"],
-            ))
-        assert entered.wait(5)
-        assert results[0] == results[1]
-        assert calls == [results[0]]
-        assert webui_task._task_manager.queue_size() == 0
-        assert webui_task.is_generation_active(results[0])
-    finally:
-        release.set()
-        deadline = time.monotonic() + 5
-        while webui_task._active_submissions and time.monotonic() < deadline:
-            time.sleep(0.01)
-    assert not webui_task._active_submissions
-    # 完成之后同样的内容可以有意重新生成，不会永久去重。
-    assert webui_task.submit_generation("intentional-new-job", params, capture_logs=False) == "intentional-new-job"
-
-
 def test_failed_submission_releases_duplicate_reservation(isolated_jobs):
     params = VideoParams(video_subject="test")
     with patch.object(webui_task._task_manager, "add_task", side_effect=RuntimeError("queue unavailable")):
@@ -178,59 +145,3 @@ def test_parallel_real_downloads_publish_activity_from_worker_threads(isolated_j
     assert {task_id for task_id, _ in activities} == {"parallel"}
 
 
-def test_first_status_read_failure_still_registers_automatic_refresh():
-    """真实 Streamlit 运行时必须在首次状态读取失败后仍登记定时 Fragment。"""
-    from pathlib import Path
-
-    entry = Path(__file__).resolve().parents[2]/"webui"/"Main.py"
-    script = f'''
-import ast
-from pathlib import Path
-from types import SimpleNamespace
-import streamlit as st
-from loguru import logger
-from app.models import const
-from streamlit.runtime.scriptrunner import get_script_run_ctx
-def unavailable(_task_id):
-    raise OSError("state store temporarily unavailable")
-sm = SimpleNamespace(state=SimpleNamespace(get_task=unavailable))
-webui_task = SimpleNamespace(TASK_LOG_REFRESH_INTERVAL_SECONDS=.5, is_generation_active=lambda _id: True)
-tr = lambda key: key
-_current_generation_task_id = lambda: "recovering"
-_normalize_task_state = lambda value: value
-_remove_active_generation_task = lambda _id: None
-_render_generation_task_snapshot = lambda *_args: st.info("running")
-nodes = [n for n in ast.parse(Path({str(entry)!r}).read_text()).body
-    if isinstance(n, ast.FunctionDef) and n.name in {{"_render_current_generation_task", "_render_running_generation_task"}}]
-exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), {str(entry)!r}, "exec"))
-_render_current_generation_task()
-st.session_state["refresh_fragment_count"] = len(get_script_run_ctx().fragment_storage._fragments)
-'''
-    app = AppTest.from_string(script, default_timeout=30).run()
-    assert not app.exception
-    assert app.session_state["refresh_fragment_count"] == 1
-
-
-def test_persisted_processing_job_can_be_untracked_after_service_restart(isolated_jobs, tmp_path, monkeypatch):
-    """持久状态还在、当前服务已没有执行线程时，不能永远锁住生成按钮。"""
-    from pathlib import Path
-
-    monkeypatch.setattr(utils, "task_dir", lambda *_a, **_k: str(tmp_path))
-    job = str(uuid4())
-    isolated_jobs.update_task(job, generation_submitted_at=time.time()-600,
-        generation_activity={"phase":"generating", "remote_id":"existing-paid-task"})
-    assert not webui_task.is_generation_active(job)
-    entry = Path(__file__).resolve().parents[2]/"webui"/"Main.py"
-    with patch.object(config, "try_save_config", return_value=True):
-        app = AppTest.from_file(str(entry), default_timeout=60)
-        app.query_params["generation_task"] = job
-        app.run()
-        assert not app.exception
-        assert app.button(key="generate_video_button").disabled
-        app.button(key=f"stop_tracking_generation_{job}").click().run()
-        assert not app.exception
-        assert not app.button(key="generate_video_button").disabled
-        assert not app.session_state["current_generation_task_id"]
-        assert "generation_task" not in app.query_params
-    assert isolated_jobs.get_task(job)["state"] == const.TASK_STATE_PROCESSING
-    assert isolated_jobs.get_task(job)["generation_activity"]["remote_id"] == "existing-paid-task"

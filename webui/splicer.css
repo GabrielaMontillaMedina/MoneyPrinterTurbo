@@ -1,0 +1,168 @@
+/* =============================================================================
+   Splicer — hoja de estilos
+   Toda la paleta vive en estas variables (y en primaryColor de
+   webui/.streamlit/config.toml). Cambiar de paleta = cambiar este bloque.
+   Paleta actual: Salvia (verde salvia claro + verde bosque).
+   ========================================================================== */
+:root {
+  --paper: #EEF2EF;        /* fondo salvia */
+  --surface: #FFFFFF;      /* tarjetas */
+  --sunken: #E4EBE6;       /* pistas, chips neutros */
+  --line: #D3DDD7;         /* bordes */
+  --line-soft: #E6ECE8;    /* divisores internos */
+  --ink: #12201B;          /* texto principal (tinta verdosa)  15:1 */
+  --ink-2: #4A5C55;        /* texto secundario                 6.3:1 */
+  --ink-3: #5E6F68;        /* metadatos y números              5.0:1 */
+  --accent: #0E7C66;       /* verde bosque: acción             5.1:1 */
+  --accent-hover: #0B6553;
+  --accent-press: #084D40;
+  --accent-tint: #E3F2EE;
+  --on-accent: #FFFFFF;
+  --ok: #1E8A4C;
+  --warn: #B45309;
+  --error: #C0362C;
+  --stage: #12201B;        /* marco de vista previa */
+  --sans: 'Inter Tight', system-ui, sans-serif;
+  --mono: 'JetBrains Mono', ui-monospace, monospace;
+}
+
+/* ---- Lienzo: sin cabecera ni barra lateral de Streamlit -------------------- */
+header[data-testid="stHeader"], [data-testid="stToolbar"], [data-testid="stDecoration"],
+[data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"], footer, #MainMenu {
+  display: none !important; }
+.stApp { background: var(--paper); }
+.block-container { max-width: none !important; padding: 0 !important; }
+.stMainBlockContainer { padding: 0 !important; }
+.stHorizontalBlock.st-key-shell, .st-key-shell { gap: 0 !important; }
+
+/* ---- Menú lateral (columna propia, siempre visible) ------------------------ */
+.st-key-navpanel { position: sticky; top: 0; min-height: 100vh; box-sizing: border-box;
+  padding: 28px 20px 24px !important; border-right: 1px solid var(--line); gap: 4px !important; }
+.sp-brand { display: flex; align-items: center; gap: 10px; font-size: 19px; font-weight: 700;
+  letter-spacing: -0.02em; color: var(--ink); margin: 0 0 28px 2px; }
+.sp-logo { color: var(--ink); flex: none; }
+
+.st-key-navpanel .stButton > button { width: 100%; min-height: 40px; justify-content: space-between;
+  padding: 0 12px; border-radius: 8px; border: none; background: transparent; color: var(--ink-2);
+  font-weight: 500; font-size: 14px; box-shadow: none; }
+.st-key-navpanel .stButton > button:hover { background: var(--sunken); color: var(--ink); }
+.st-key-navpanel .stButton > button::after { font-family: var(--mono); font-size: 11px; color: var(--ink-3); }
+.st-key-navpanel .stButton > button[kind="primary"] { background: var(--ink); color: var(--paper); font-weight: 600; }
+.st-key-navpanel .stButton > button[kind="primary"]::after { color: var(--paper); opacity: 0.6; }
+.st-key-nav_video button::after { content: "01"; }
+.st-key-nav_shorts button::after { content: "02"; }
+.st-key-nav_library button::after { content: "03"; }
+.st-key-nav_settings button::after { content: "04"; }
+.st-key-navpanel .stButton p { font-size: 14px; }
+
+.st-key-navstatus { margin-top: auto; padding-top: 24px; }
+.sp-status { display: flex; flex-direction: column; gap: 8px; font-size: 12px; color: var(--ink-2); }
+.sp-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 8px; }
+.sp-dot.ok { background: var(--ok); } .sp-dot.off { background: var(--error); } .sp-dot.warn { background: var(--warn); }
+
+/* ---- Contenido ------------------------------------------------------------ */
+.st-key-mainpanel { padding: 28px 40px 40px !important; gap: 24px !important; max-width: 1360px; }
+.st-key-pagehead { border-bottom: 1px solid var(--line); padding-bottom: 20px !important; }
+.sp-eyebrow { font-family: var(--mono); font-size: 12px; color: var(--ink-2); letter-spacing: 0.04em; }
+.sp-title { margin: 6px 0 0 !important; padding: 0 !important; font-size: 36px !important;
+  font-weight: 600 !important; letter-spacing: -0.03em; line-height: 1.15 !important; color: var(--ink); }
+
+/* Título editable: texto grande, sin caja */
+.st-key-subject [data-baseweb="input"], .st-key-subject [data-baseweb="base-input"],
+.st-key-subject [data-testid="stTextInputRootElement"] {
+  border: none !important; background: transparent !important; box-shadow: none !important; }
+.st-key-subject input { font-family: var(--sans) !important; font-size: 36px !important;
+  font-weight: 600 !important; letter-spacing: -0.03em; color: var(--ink) !important;
+  background: transparent !important; padding: 2px 0 !important; height: auto !important; }
+.st-key-subject input::placeholder { color: #93A39C; }
+.st-key-subject [data-baseweb="input"]:focus-within { box-shadow: inset 0 -2px 0 var(--accent) !important; }
+
+/* ---- Botones -------------------------------------------------------------- */
+.stButton > button { min-height: 44px; border-radius: 8px; font-weight: 500; font-size: 14px; }
+.stButton > button[kind="secondary"] { background: var(--surface); border: 1px solid var(--line); color: var(--ink); }
+.stButton > button[kind="secondary"]:hover { border-color: var(--ink-3); color: var(--ink); }
+.stButton > button[kind="primary"] { background: var(--accent); border: 1px solid var(--accent);
+  color: var(--on-accent); font-weight: 600; }
+.stButton > button[kind="primary"]:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.stButton > button[kind="primary"]:active { background: var(--accent-press); }
+.stButton > button[kind="primary"]:disabled { background: var(--accent); border-color: var(--accent);
+  color: var(--on-accent); opacity: 0.4; }
+.st-key-listen button { min-height: 32px; height: 32px; padding: 0 12px; font-size: 12px; }
+
+/* ---- Tarjetas ------------------------------------------------------------- */
+[class*="st-key-card_"] { background: var(--surface); border: 1px solid var(--line) !important;
+  border-radius: 12px !important; padding: 18px 20px !important; gap: 14px !important; }
+.sp-card-title { display: flex; justify-content: space-between; align-items: center;
+  font-size: 13px; font-weight: 600; color: var(--ink); }
+.sp-card-title .meta, .sp-meta { font-family: var(--mono); font-weight: 400; font-size: 12px; color: var(--ink-2); }
+.sp-row { display: flex; justify-content: space-between; font-size: 13px; color: var(--ink); margin-bottom: -6px; }
+.sp-row .v { font-family: var(--mono); color: var(--ink-2); }
+
+/* Tarjeta de guion: cabecera, área sin caja y pie, como en el prototipo */
+.st-key-card_script { padding: 0 !important; gap: 0 !important; }
+.st-key-scripthead { padding: 12px 20px !important; border-bottom: 1px solid var(--line-soft); }
+.st-key-scriptbody { padding: 0 !important; }
+.st-key-script [data-baseweb="textarea"], .st-key-script [data-baseweb="base-input"] {
+  border: none !important; background: transparent !important; box-shadow: none !important; border-radius: 0 !important; }
+.st-key-script textarea { padding: 20px 24px !important; font-size: 16px !important; line-height: 1.7 !important;
+  color: var(--ink) !important; background: transparent !important; }
+.st-key-scriptfoot { padding: 14px 20px !important; border-top: 1px solid var(--line-soft); }
+.st-key-aiopts { padding: 16px 20px 0 !important; }
+
+/* Control segmentado tipo pastilla */
+[data-testid="stButtonGroup"] > div { background: var(--sunken); padding: 3px; border-radius: 8px; gap: 2px; width: fit-content; }
+[data-testid="stButtonGroup"] button { border: none !important; background: transparent !important; min-height: 32px;
+  height: 32px; padding: 0 14px; border-radius: 6px !important; color: var(--ink-2) !important; font-size: 13px; }
+[data-testid="stButtonGroup"] button[data-testid$="Active"], [data-testid="stButtonGroup"] button[kind$="Active"] {
+  background: var(--surface) !important; color: var(--ink) !important; font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); }
+
+/* Chips */
+.sp-chips { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.sp-chips .label { font-size: 12px; color: var(--ink-2); margin-right: 4px; }
+.sp-chip { font-family: var(--mono); font-size: 12px; padding: 5px 10px; border-radius: 999px;
+  background: var(--accent-tint); color: var(--accent-hover); }
+.sp-chip.muted { background: var(--sunken); color: var(--ink-2); }
+
+/* Sliders: sin burbuja de valor; el valor va en la fila de etiqueta */
+[data-testid="stSliderThumbValue"], [data-testid="stSliderTickBarMin"], [data-testid="stSliderTickBarMax"],
+[data-testid="stSliderTickBar"] { display: none !important; }
+
+/* ---- Vista previa 16:9 ---------------------------------------------------- */
+.sp-preview { position: relative; aspect-ratio: 16 / 9; border-radius: 12px; overflow: hidden;
+  background: var(--stage); }
+.sp-preview::before { content: ""; position: absolute; inset: 0;
+  background: repeating-linear-gradient(135deg, rgba(255,255,255,0.04) 0 14px, rgba(255,255,255,0.08) 14px 28px); }
+.sp-preview .tag { position: absolute; top: 12px; left: 12px; font-family: var(--mono); font-size: 11px;
+  color: #BDBDB6; letter-spacing: 0.04em; }
+.sp-preview .sub { position: absolute; left: 6%; right: 6%; text-align: center; font-weight: 700; line-height: 1.25; }
+
+/* ---- Barra de proceso ----------------------------------------------------- */
+.sp-pipeline { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); border: 1px solid var(--line);
+  border-radius: 12px; overflow: hidden; background: var(--surface); }
+.sp-pipeline .step { padding: 14px 16px; border-right: 1px solid var(--line-soft); display: flex; flex-direction: column; gap: 4px; }
+.sp-pipeline .step:last-child { border-right: none; }
+.sp-pipeline .n { font-family: var(--mono); font-size: 11px; color: var(--ink-3); }
+.sp-pipeline .name { font-size: 13px; font-weight: 500; color: var(--ink-2); }
+.sp-pipeline .done .n { color: var(--ok); }
+.sp-pipeline .done .name, .sp-pipeline .active .name { color: var(--ink); font-weight: 600; }
+.sp-pipeline .active { background: var(--accent-tint); }
+.sp-pipeline .active .n { color: var(--accent); }
+.sp-pipeline .failed { background: #FBEDEB; }
+.sp-pipeline .failed .n { color: var(--error); }
+
+/* ---- Biblioteca y shorts -------------------------------------------------- */
+.sp-clip-title { font-weight: 600; font-size: 14px; margin-top: 6px; line-height: 1.3; color: var(--ink); }
+.sp-clip-meta { font-family: var(--mono); color: var(--ink-3); font-size: 12px; }
+.sp-empty { border: 1px dashed var(--line); border-radius: 12px; padding: 32px; text-align: center;
+  color: var(--ink-2); font-size: 14px; background: var(--surface); }
+
+[data-testid="stCode"] pre { font-size: 12px !important; }
+[data-testid="stExpander"] details { background: var(--surface); border-color: var(--line) !important; border-radius: 12px; }
+
+@media (max-width: 900px) {
+  .st-key-navpanel { position: static; min-height: 0; border-right: none; border-bottom: 1px solid var(--line); }
+  .st-key-navstatus { margin-top: 12px; }
+  .st-key-mainpanel { padding: 20px !important; }
+  .sp-pipeline { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}

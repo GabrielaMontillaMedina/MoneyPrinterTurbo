@@ -1567,21 +1567,6 @@ def validate_subtitle_colors(params: VideoParams) -> None:
             raise ValueError(f"invalid subtitle color: {field}") from exc
 
 
-def subtitle_colors_are_indistinguishable(params: VideoParams) -> bool:
-    """判断字幕文字和背景是否同色，提醒用户可能无法看清字幕。"""
-    if not params.subtitle_enabled or not params.text_background_color:
-        return False
-
-    def normalize_color(value):
-        if isinstance(value, bool):
-            return "#000000" if value else ""
-        return str(value or "").strip().lower()
-
-    text_color = normalize_color(params.text_fore_color)
-    background_color = normalize_color(params.text_background_color)
-    return bool(text_color and text_color == background_color)
-
-
 @lru_cache(maxsize=64)
 def _subtitle_font_supports_sample(font_path: str, sample: str) -> bool:
     """检查字体是否包含样本文字需要的字形，并缓存重复检查结果。"""
@@ -1607,24 +1592,6 @@ def _subtitle_font_supports_sample(font_path: str, sample: str) -> bool:
         # 字体探测失败不应阻止用户生成；保留日志供环境兼容问题排查。
         logger.warning(f"failed to inspect subtitle font glyphs: {font_path}, {e}")
         return True
-
-
-def subtitle_font_supports_text(font_path: str, text: str) -> bool:
-    """检查字体能否绘制文本中的字母和数字，忽略空白及标点符号。"""
-    sample = "".join(
-        dict.fromkeys(
-            char
-            for char in str(text or "")
-            if unicodedata.category(char)[0] in {"L", "N"}
-        )
-    )[:64]
-    if not sample:
-        return True
-    if subtitle_shaping.needs_shaping(sample):
-        # 阿拉伯字母文本由 khatt 绘制，所选字体缺字时改用后备字体：
-        # 判断实际用来绘制的字体能否画出全部字母和数字。
-        return subtitle_shaping.supports_text(font_path, sample)
-    return _subtitle_font_supports_sample(font_path, sample)
 
 
 def generate_video(

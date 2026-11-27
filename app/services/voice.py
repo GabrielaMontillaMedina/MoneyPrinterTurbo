@@ -25,7 +25,6 @@ from loguru import logger
 from moviepy.audio.io.AudioFileClip import AudioFileClip
 
 from app.config import config
-from app.services import bgm
 from app.utils import utils
 from app.utils.subtitle_reader import moviepy_subtitles
 from app.utils.subtitle_writer import staged_subtitle_file
@@ -43,12 +42,6 @@ NO_VOICE_NAME = "no-voice"
 _NO_VOICE_ALIASES = {NO_VOICE_NAME, "none"}
 
 
-def _configure_pydub_ffmpeg(audio_segment_cls):
-    configured_ffmpeg = utils.get_ffmpeg_binary()
-    if configured_ffmpeg:
-        audio_segment_cls.converter = configured_ffmpeg
-
-
 def mktimestamp(time_unit: float) -> str:
     """
     将 edge_tts 使用的 100 纳秒时间单位转换为字幕时间戳。
@@ -64,9 +57,6 @@ def mktimestamp(time_unit: float) -> str:
     minute, remainder = divmod(remainder, 60_000)
     seconds, milliseconds = divmod(remainder, 1000)
     return f"{hour:02d}:{minute:02d}:{seconds:02d}.{milliseconds:03d}"
-
-
-KOKORO_DEFAULT_VOICE = "af_heart"
 
 
 _AZURE_VOICES_DATA_FILE = os.path.join(
@@ -1167,19 +1157,6 @@ def azure_tts_v1(
                         f"{temp_path}, error: {remove_error}"
                     )
     return None
-
-
-def _validate_remote_tts_audio(file_path: str) -> None:
-    """Decode accepted audio fully before replacing a successful narration.
-
-    MoviePy's duration/initial frame probe does not validate later MP3 frames.
-    Reuse the bounded, self-contained FFmpeg audio validator without following
-    playlists or resubmitting an already accepted speech request.
-    """
-    try:
-        bgm.validate_audio_file(file_path, timeout_seconds=120)
-    except (bgm.BgmUploadError, bgm.BgmServiceError) as exc:
-        raise ValueError("TTS returned audio that could not be fully decoded") from exc
 
 
 def _format_text(text: str) -> str:

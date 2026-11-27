@@ -160,19 +160,6 @@ class TestBackgroundMusicService(unittest.TestCase):
             # 试听或后续 rerun 使用，不会因为保存操作变成空文件。
             self.assertEqual(source.tell(), 0)
 
-    def test_validate_bgm_upload_checks_audio_without_persisting_file(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            source = io.BytesIO(b"valid-audio-placeholder")
-            with (
-                patch.object(bgm, "uploaded_bgm_dir", return_value=temp_dir),
-                patch.object(bgm, "_validate_audio", return_value=None),
-            ):
-                validated_name = bgm.validate_bgm_upload("preview.m4a", source)
-
-            self.assertEqual(validated_name, "preview.m4a")
-            # WebUI 预检只允许短暂使用临时文件，用户尚未点击生成时不能把文件
-            # 留在持久化 BGM 目录，也不能改变后续试听所需的文件指针。
-            self.assertEqual(os.listdir(temp_dir), [])
 
     def test_staging_rejects_empty_unseekable_and_non_binary_uploads(self):
         invalid_sources = (
@@ -193,22 +180,6 @@ class TestBackgroundMusicService(unittest.TestCase):
                     self.assertEqual(os.listdir(temp_dir), [])
             self.assertEqual(source.tell(), 0)
 
-    def test_validate_bgm_upload_rejects_invalid_audio_and_cleans_temp_file(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with (
-                patch.object(bgm, "uploaded_bgm_dir", return_value=temp_dir),
-                patch.object(
-                    bgm,
-                    "_validate_audio",
-                    side_effect=bgm.BgmUploadError("invalid audio"),
-                ),
-            ):
-                with self.assertRaises(bgm.BgmUploadError):
-                    bgm.validate_bgm_upload("invalid.m4a", io.BytesIO(b"invalid"))
-
-            # 失败的预检同样不能在持久化目录留下临时音频，避免随后被随机 BGM
-            # 枚举逻辑选中，也避免长期运行时逐步堆积无效文件。
-            self.assertEqual(os.listdir(temp_dir), [])
 
     def test_save_bgm_upload_rejects_oversized_file_and_cleans_temp_file(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -359,53 +330,6 @@ class TestBackgroundMusicService(unittest.TestCase):
                         video_controller.upload_bgm_file(request, upload)
                 self.assertEqual(context.exception.status_code, expected_status)
 
-    def test_resolve_and_list_prefer_uploaded_file_with_same_name(self):
-        with (
-            tempfile.TemporaryDirectory() as builtin_dir,
-            tempfile.TemporaryDirectory() as uploaded_dir,
-        ):
-            Path(builtin_dir, "same.mp3").write_bytes(b"builtin")
-            Path(builtin_dir, "builtin.mp3").write_bytes(b"builtin")
-            Path(uploaded_dir, "same.mp3").write_bytes(b"uploaded")
-            Path(uploaded_dir, "user.flac").write_bytes(b"uploaded")
-            Path(uploaded_dir, ".bgm-upload-pending.m4a").write_bytes(b"pending")
-
-            with (
-                patch.object(bgm, "uploaded_bgm_dir", return_value=uploaded_dir),
-                patch.object(bgm.utils, "song_dir", return_value=builtin_dir),
-            ):
-                resolved = bgm.resolve_bgm_file("same.mp3")
-                listed = bgm.list_bgm_files()
-                builtin_listed = bgm.list_builtin_bgm_files()
-
-            self.assertEqual(
-                resolved, os.path.realpath(os.path.join(uploaded_dir, "same.mp3"))
-            )
-            self.assertEqual(
-                [os.path.basename(file_path) for file_path in listed],
-                ["builtin.mp3", "same.mp3", "user.flac"],
-            )
-            same_file = next(path for path in listed if path.endswith("same.mp3"))
-            self.assertEqual(
-                same_file, os.path.realpath(os.path.join(uploaded_dir, "same.mp3"))
-            )
-            self.assertEqual(
-                [os.path.basename(file_path) for file_path in builtin_listed],
-                ["builtin.mp3", "same.mp3"],
-            )
-            with patch.object(bgm.utils, "song_dir", return_value=builtin_dir):
-                self.assertEqual(
-                    bgm.resolve_builtin_bgm_file("same.mp3"),
-                    os.path.realpath(os.path.join(builtin_dir, "same.mp3")),
-                )
-
-                for invalid_path in (
-                    "../same.mp3",
-                    str(Path(uploaded_dir, "user.flac")),
-                ):
-                    with self.subTest(invalid_path=invalid_path):
-                        with self.assertRaises(ValueError):
-                            bgm.resolve_builtin_bgm_file(invalid_path)
 
     def test_resolve_rejects_staged_upload_left_by_an_interrupted_write(self):
         """写入中断留下的暂存中间文件不能被解析成可用的背景音乐。

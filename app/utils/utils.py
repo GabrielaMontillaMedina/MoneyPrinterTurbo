@@ -4,10 +4,9 @@ import os
 import re
 import shutil
 import subprocess
-from functools import lru_cache
 from pathlib import Path
 import threading
-from typing import Any, Iterable
+from typing import Any
 import unicodedata
 from uuid import uuid4
 
@@ -282,13 +281,6 @@ def text_to_srt(idx: int, msg: str, start_time: float, end_time: float) -> str:
     return srt
 
 
-def str_contains_punctuation(word):
-    for p in const.PUNCTUATIONS:
-        if p in word:
-            return True
-    return False
-
-
 # Thai and Lao letters, vowel signs and tone marks. The repetition marks ๆ and ໆ
 # and the abbreviation marks ฯ and ຯ are left out: a space next to them is inside
 # a sentence, as in "เด็ก ๆ ชอบ" and "กรุงเทพฯ เป็น".
@@ -397,14 +389,6 @@ def contains_han(text: str) -> bool:
             r"\U00020000-\U0002fa1f\U00030000-\U000323af]",
             text,
         )
-    )
-
-
-def has_only_latin_letters(text: str) -> bool:
-    """至少含一个拉丁字母，且没有其他文字的字母。"""
-    letters = [char for char in unicodedata.normalize("NFKC", text) if char.isalpha()]
-    return bool(letters) and all(
-        unicodedata.name(char, "").startswith("LATIN ") for char in letters
     )
 
 
@@ -703,65 +687,6 @@ def md5(text):
     import hashlib
 
     return hashlib.md5(text.encode("utf-8")).hexdigest()
-
-
-def resolve_ui_language(
-    saved_language: str | None,
-    browser_locale: str | None,
-    supported_languages: Iterable[str],
-    default_language: str = "en",
-) -> str:
-    """
-    按“已保存设置、浏览器语言、默认语言”的优先级选择界面语言。
-
-    浏览器通常返回带地区的 locale，例如 ``zh-CN``、``pt-BR``。语言文件使用
-    ``zh``、``pt`` 这类基础代码，因此先尝试完整匹配，再回退到连字符前的语言
-    代码。函数保持纯逻辑，避免把浏览器上下文和配置写入耦合到工具层，便于测试。
-    """
-    supported = [str(language).strip() for language in supported_languages]
-    supported_by_lower = {
-        language.lower(): language for language in supported if language
-    }
-
-    def match_language(value: str | None) -> str | None:
-        normalized = str(value or "").strip().replace("_", "-").lower()
-        if not normalized:
-            return None
-        if normalized in supported_by_lower:
-            return supported_by_lower[normalized]
-        base_language = normalized.split("-", 1)[0]
-        return supported_by_lower.get(base_language)
-
-    saved_match = match_language(saved_language)
-    if saved_match:
-        return saved_match
-
-    browser_match = match_language(browser_locale)
-    if browser_match:
-        return browser_match
-
-    default_match = match_language(default_language)
-    if default_match:
-        return default_match
-
-    # 正常项目始终包含英文；保留空语言集合兜底，避免损坏的语言目录让页面
-    # 初始化直接抛异常，后续翻译函数会继续显示原始 key 以便诊断。
-    return supported[0] if supported else default_language
-
-
-@lru_cache(maxsize=8)
-def load_locales(i18n_dir):
-    # WebUI 每次交互都会触发 Streamlit 重新执行脚本，语言文件运行期不会变化，
-    # 因此缓存解析结果，避免反复读取和解析所有 i18n JSON 文件。
-    _locales = {}
-    for root, dirs, files in os.walk(i18n_dir):
-        for file in files:
-            # macOS 归档在其他系统解包后可能留下 AppleDouble 元数据。
-            if file.endswith(".json") and not file.startswith("._"):
-                lang = file.split(".")[0]
-                with open(os.path.join(root, file), "r", encoding="utf-8-sig") as f:
-                    _locales[lang] = json.loads(f.read())
-    return _locales
 
 
 def parse_extension(filename):

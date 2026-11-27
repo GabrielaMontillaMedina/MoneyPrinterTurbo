@@ -21,7 +21,6 @@ from app.models.llm_provider import (
     LLM_PROVIDER_REGISTRY,
     LLM_PROVIDERS,
     get_llm_provider,
-    normalize_provider_override,
 )
 from app.models.schema import VideoScriptRequest, VideoSocialMetadataRequest
 from app.services import llm
@@ -271,72 +270,6 @@ class TestScriptPromptOptions(unittest.TestCase):
             )
 
 
-class TestLLMConnection(unittest.TestCase):
-    def setUp(self):
-        self.original_app_config = dict(config.app)
-
-    def tearDown(self):
-        config.app.clear()
-        config.app.update(self.original_app_config)
-
-    def test_connection_sends_one_minimal_request(self):
-        """连接测试只发送一次固定最小请求，不触发脚本生成重试。"""
-        with (
-            patch.object(llm, "_generate_response", return_value="OK") as generate,
-            patch.object(llm, "perf_counter", side_effect=[10.0, 10.25]),
-        ):
-            result = llm.test_connection()
-
-        generate.assert_called_once_with(
-            prompt="Reply with exactly: OK",
-            request_timeout=llm.LLM_CONNECTION_TEST_TIMEOUT_SECONDS,
-            max_retries=llm.LLM_CONNECTION_TEST_MAX_RETRIES,
-        )
-        self.assertEqual(result, (True, "", 0.25))
-
-
-    def test_connection_failure_hint_for_timeout_errors(self):
-        """超时/连接失败要附上排查方向，而不是只显示 SDK 原始文案。"""
-        with (
-            patch.object(
-                llm, "_generate_response", return_value="Error: Request timed out."
-            ),
-            patch.object(llm, "perf_counter", side_effect=[0.0, 5.0]),
-        ):
-            ok, error, elapsed = llm.test_connection()
-
-        self.assertFalse(ok)
-        self.assertEqual(elapsed, 5.0)
-        self.assertIn("Request timed out.", error)
-        self.assertIn(f"{llm.LLM_CONNECTION_TEST_TIMEOUT_SECONDS:.0f}s", error)
-        self.assertIn("reachable", error)
-        self.assertIn("proxy", error)
-
-    def test_connection_returns_provider_error(self):
-        """Provider 返回错误时应保留可诊断信息，并报告本次请求耗时。"""
-        with (
-            patch.object(
-                llm,
-                "_generate_response",
-                return_value="Error: invalid API key",
-            ),
-            patch.object(llm, "perf_counter", side_effect=[20.0, 20.5]),
-        ):
-            result = llm.test_connection()
-
-        self.assertEqual(result, (False, "invalid API key", 0.5))
-
-    def test_connection_rejects_empty_response(self):
-        """极端情况下的空响应应显示明确错误，而不是误报连接成功。"""
-        with (
-            patch.object(llm, "_generate_response", return_value=""),
-            patch.object(llm, "perf_counter", side_effect=[30.0, 31.0]),
-        ):
-            result = llm.test_connection()
-
-        self.assertEqual(result, (False, "LLM returned an empty response", 1.0))
-
-
 class TestLiteLLMProvider(unittest.TestCase):
     def setUp(self):
         self.original_app_config = dict(config.app)
@@ -345,21 +278,6 @@ class TestLiteLLMProvider(unittest.TestCase):
         config.app.clear()
         config.app.update(self.original_app_config)
 
-
-    def test_provider_defaults_are_not_persisted_as_user_overrides(self):
-        """默认值只用于运行和展示，只有不同值才应写入用户配置。"""
-        self.assertEqual(
-            normalize_provider_override("gpt-5.5", "gpt-5.5"),
-            "",
-        )
-        self.assertEqual(
-            normalize_provider_override("  gpt-5.5  ", "gpt-5.5"),
-            "",
-        )
-        self.assertEqual(
-            normalize_provider_override("gpt-5.6-custom", "gpt-5.5"),
-            "gpt-5.6-custom",
-        )
 
     def test_provider_registry_has_unique_stable_ids(self):
         """Registry 是 Provider 列表的唯一数据源，ID 必须唯一且默认项存在。"""

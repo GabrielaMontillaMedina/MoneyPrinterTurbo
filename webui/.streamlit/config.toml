@@ -7,15 +7,15 @@ toolbarMode = "minimal"
 [logger]
 hideWelcomeMessage = true
 
-# Encuadre — grafito y cobalto. La paleta completa está documentada en webui/encuadre.css.
+# Splicer — paleta Salvia. La paleta completa está en webui/splicer.css.
 [theme]
 base = "light"
-primaryColor = "#2547D0"
-backgroundColor = "#F4F4F1"
+primaryColor = "#0E7C66"
+backgroundColor = "#EEF2EF"
 secondaryBackgroundColor = "#FFFFFF"
-textColor = "#111111"
-linkColor = "#1F3FBF"
-borderColor = "#DEDED8"
+textColor = "#12201B"
+linkColor = "#0B6553"
+borderColor = "#D3DDD7"
 showWidgetBorder = true
 baseRadius = "8px"
 buttonRadius = "8px"
@@ -25,9 +25,9 @@ codeFont = "JetBrains Mono:https://fonts.googleapis.com/css2?family=JetBrains+Mo
 greenColor = "#1E8A4C"
 orangeColor = "#B45309"
 redColor = "#C0362C"
-blueColor = "#2547D0"
+blueColor = "#0E7C66"
 
 [theme.sidebar]
-backgroundColor = "#F4F4F1"
+backgroundColor = "#EEF2EF"
 secondaryBackgroundColor = "#FFFFFF"
-borderColor = "#DEDED8"
+borderColor = "#D3DDD7"

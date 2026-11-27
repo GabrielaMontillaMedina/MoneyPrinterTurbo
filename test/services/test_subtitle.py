@@ -63,29 +63,6 @@ class TestSubtitleService(unittest.TestCase):
             missing_file = Path(tmp_dir) / "missing.srt"
             self.assertEqual(subtitle.file_to_subtitles(str(missing_file)), [])
 
-    def test_transcribe_audio_bytes_returns_editable_text_and_cleans_temps(self):
-        temporary_paths = []
-
-        def fake_create(audio_file, subtitle_file, word_level=False, log_details=True):
-            self.assertFalse(word_level)
-            self.assertFalse(log_details)
-            temporary_paths.extend([Path(audio_file), Path(subtitle_file)])
-            self.assertEqual(Path(audio_file).read_bytes(), b"wav-audio")
-            Path(subtitle_file).write_text(
-                "1\n00:00:00,000 --> 00:00:01,000\n第一句\n\n"
-                "2\n00:00:01,000 --> 00:00:02,000\nOpen A I\n\n",
-                encoding="utf-8",
-            )
-
-        with patch.object(subtitle, "create", side_effect=fake_create):
-            transcript = subtitle.transcribe_audio_bytes(b"wav-audio")
-
-        self.assertEqual(transcript, "第一句 Open A I")
-        self.assertTrue(all(not path.exists() for path in temporary_paths))
-
-    def test_transcribe_audio_bytes_returns_empty_when_whisper_fails(self):
-        with patch.object(subtitle, "create", return_value=""):
-            self.assertEqual(subtitle.transcribe_audio_bytes(b"wav-audio"), "")
 
     def test_create_can_hide_sensitive_paths_and_recognized_text(self):
         class _FakeWhisperModel:

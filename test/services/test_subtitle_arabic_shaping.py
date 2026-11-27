@@ -260,17 +260,6 @@ def test_non_arabic_wrapping_gets_no_direction_marks():
         assert RLM not in wrapped and LRM not in wrapped
 
 
-def test_webui_font_check_judges_the_font_that_draws_arabic():
-    # 纯阿拉伯文：后备字体会补上字形，不再误报字体不支持。
-    assert vd.subtitle_font_supports_text(DEFAULT_FONT, "مرحبا بالعالم")
-    # 阿拉伯文夹中文：后备字体画阿拉伯文，所选字体画中文，两者都能画出。
-    assert vd.subtitle_font_supports_text(DEFAULT_FONT, "مرحبا 你好")
-    # 其他语言的检测保持不变。
-    vietnamese_only = str(FONT_DIR / "BeVietnamPro-Medium.ttf")
-    assert not vd.subtitle_font_supports_text(vietnamese_only, "你好世界")
-    assert vd.subtitle_font_supports_text(DEFAULT_FONT, "你好世界")
-
-
 class FakeAudio:
     duration = 3
 

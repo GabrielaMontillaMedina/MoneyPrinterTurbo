@@ -1,4 +1,4 @@
-"""Encuadre: crea videos 16:9 a partir de tu guion y sácales versiones 9:16.
+"""Splicer: crea videos 16:9 a partir de tu guion y sácales versiones 9:16.
 
 Solo herramientas gratuitas:
   - Guion y referencias: Ollama (local)
@@ -7,10 +7,11 @@ Solo herramientas gratuitas:
   - Subtítulos: Edge o Whisper (local)
   - Música: biblioteca local
 
-Ejecutar:  streamlit run webui/Main.py   (o studio.bat)
+Ejecutar:  Splicer.bat   (o: streamlit run webui/Main.py)
 """
 
 import html
+import json
 import os
 import sys
 import time
@@ -28,20 +29,24 @@ from app.config import config  # noqa: E402
 from app.models import const  # noqa: E402
 from app.models.schema import VideoAspect, VideoConcatMode, VideoParams  # noqa: E402
 from app.services import bgm as bgm_service  # noqa: E402
-from app.services import llm, shorts, voice, webui_task  # noqa: E402
+from app.services import key_check, llm, shorts, voice, webui_task  # noqa: E402
 from app.services import state as sm  # noqa: E402
 from app.utils import utils  # noqa: E402
 
-st.set_page_config(page_title="Encuadre", page_icon="▣", layout="wide",
-                   initial_sidebar_state="expanded")
+st.set_page_config(page_title="Splicer", page_icon=str(Path(__file__).with_name("splicer-icon.png")), layout="wide",
+                   initial_sidebar_state="collapsed")
 st.markdown(
-    f"<style>{Path(__file__).with_name('encuadre.css').read_text(encoding='utf-8')}</style>",
+    f"<style>{Path(__file__).with_name('splicer.css').read_text(encoding='utf-8-sig')}</style>",
     unsafe_allow_html=True,
 )
 
+LOGO_SVG = ("<svg class='sp-logo' width='26' height='26' viewBox='0 0 64 64' aria-hidden='true'>"
+            "<rect x='6' y='15' width='52' height='34' rx='6' fill='none' stroke='currentColor' stroke-width='5'></rect>"
+            "<rect x='27' y='8' width='14' height='48' rx='3' fill='var(--accent)'></rect></svg>")
 WORDS_PER_MINUTE = 150  # ritmo medio de narración en español con Edge TTS
 FREE_SOURCES = {"pexels": "Pexels", "pixabay": "Pixabay", "coverr": "Coverr"}
-SECTIONS = ["Video 16:9", "Shorts 9:16", "Ajustes"]
+SECTIONS = [("video", "Video 16:9"), ("shorts", "Shorts 9:16"),
+            ("library", "Biblioteca"), ("settings", "Ajustes")]
 # Fases que publica el motor (generation_progress) → pasos de la barra de proceso.
 PIPELINE = [
     ("Guion", {"script"}),
@@ -53,7 +58,8 @@ PIPELINE = [
 ]
 POSITIONS = {"bottom": "Abajo", "center": "Centro", "top": "Arriba"}
 LANGS = {"es-": "Español", "en-": "Inglés", "pt-": "Portugués", "fr-": "Francés",
-         "it-": "Italiano", "de-": "Alemán", "todos": "Todos"}
+         "it-": "Italiano", "de-": "Alemán", "todos": "Todos los idiomas"}
+DRAFT_FILE = os.path.join(utils.storage_dir("drafts", create=True), "borrador.json")
 
 
 # ---------------------------------------------------------------------------
@@ -64,8 +70,13 @@ def esc(text) -> str:
     return html.escape(str(text))
 
 
-def save_settings(changes: dict):
-    config.update_config_values_nonblocking(config.app, changes)
+def md(markup: str):
+    st.markdown(markup, unsafe_allow_html=True)
+
+
+def save_settings(section: str, changes: dict):
+    target = config.ui if section == "ui" else config.app
+    config.update_config_values_nonblocking(target, changes)
     config.try_save_config()
 
 
@@ -134,26 +145,29 @@ def missing_requirements() -> list[str]:
     return problems
 
 
-def page_header(eyebrow: str, title: str | None = None):
-    st.markdown(f"<div class='enc-eyebrow'>{esc(eyebrow)}</div>", unsafe_allow_html=True)
-    if title:
-        st.markdown(f"<h1 class='enc-title'>{esc(title)}</h1>", unsafe_allow_html=True)
+def eyebrow(text: str):
+    md(f"<div class='sp-eyebrow'>{esc(text)}</div>")
 
 
-def subtitle_preview(text: str, color: str, stroke: str, size: int, position: str,
-                     vertical: bool = False) -> str:
+def page_head(label: str, title: str):
+    with st.container(key="pagehead"):
+        eyebrow(label)
+        md(f"<h1 class='sp-title'>{esc(title)}</h1>")
+
+
+def value_row(label: str, value: str):
+    md(f"<div class='sp-row'><span>{esc(label)}</span><span class='v'>{esc(value)}</span></div>")
+
+
+def subtitle_preview(text: str, color: str, stroke: str, size: int, position: str) -> str:
     # El video final mide 1080 px de alto; la vista previa escala el tamaño real.
-    scale = 0.30 if not vertical else 0.20
-    px = max(11, int(size * scale))
+    px = max(11, int(size * 0.30))
     spot = {"bottom": "bottom: 9%", "center": "top: 50%; transform: translateY(-50%)",
             "top": "top: 9%"}[position]
     shadow = ", ".join(f"{x}px {y}px 0 {stroke}" for x in (-1, 1) for y in (-1, 1))
-    return (
-        f"<div class='enc-preview{' vertical' if vertical else ''}'>"
-        f"<span class='tag'>VISTA PREVIA · SUBTÍTULOS</span>"
-        f"<span class='sub' style='{spot}; color: {color}; font-size: {px}px; "
-        f"text-shadow: {shadow};'>{esc(text)}</span></div>"
-    )
+    return (f"<div class='sp-preview'><span class='tag'>VISTA PREVIA · SUBTÍTULOS</span>"
+            f"<span class='sub' style='{spot}; color: {color}; font-size: {px}px; "
+            f"text-shadow: {shadow};'>{esc(text)}</span></div>")
 
 
 def pipeline_html(task: dict | None) -> str:
@@ -173,37 +187,70 @@ def pipeline_html(task: dict | None) -> str:
         elif i < active:
             css, mark = "done", f"{i + 1:02d} ✓"
         elif i == active:
-            pct = float((task or {}).get("progress") or 0)
-            css, mark = "active", f"{i + 1:02d} · {pct:.0f}%"
-        cells.append(f"<div class='step {css}'><span class='n'>{mark}</span>"
+            css, mark = "active", f"{i + 1:02d} · {float(task.get('progress') or 0):.0f}%"
+        cells.append(f"<div class='step {css}' role='listitem'><span class='n'>{mark}</span>"
                      f"<span class='name'>{name}</span></div>")
-    return f"<div class='enc-pipeline' role='list' aria-label='Proceso'>{''.join(cells)}</div>"
+    return f"<div class='sp-pipeline' role='list' aria-label='Proceso'>{''.join(cells)}</div>"
+
+
+def load_draft() -> dict:
+    try:
+        with open(DRAFT_FILE, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def go(section: str):
+    st.session_state["section"] = section
+
+
+# Estado inicial: sección y borrador guardado.
+st.session_state.setdefault("section", "video")
+if "draft_loaded" not in st.session_state:
+    draft = load_draft()
+    st.session_state.setdefault("subject", draft.get("subject", ""))
+    st.session_state.setdefault("script", draft.get("script", ""))
+    st.session_state["draft_loaded"] = True
 
 
 # ---------------------------------------------------------------------------
-# Barra lateral
+# Menú lateral
 # ---------------------------------------------------------------------------
 
-with st.sidebar:
-    st.markdown("<div class='enc-brand'><span class='frame'></span>Encuadre</div>",
-                unsafe_allow_html=True)
-    section = st.radio("Secciones", SECTIONS, key="nav", label_visibility="collapsed")
-
-    models = ollama_models(ollama_root())
-    model_name = config.app.get("ollama_model_name", "")
-    current_source = config.app.get("video_source", "pexels")
-    ollama_dot = "ok" if models is not None and model_name else ("warn" if models is not None else "off")
-    ollama_text = (f"Ollama · {model_name}" if models is not None and model_name
-                   else "Ollama sin modelo" if models is not None else "Ollama no responde")
-    source_name = FREE_SOURCES.get(current_source, current_source)
-    source_dot = "ok" if source_keys(current_source) else "off"
-    source_text = f"{source_name} conectado" if source_dot == "ok" else f"{source_name} sin clave"
-    st.markdown(
-        f"<div class='enc-status'><div><span class='dot {ollama_dot}'></span>{esc(ollama_text)}</div>"
-        f"<div><span class='dot {source_dot}'></span>{esc(source_text)}</div>"
-        f"<div><span class='dot ok'></span>Edge TTS · voz gratuita</div></div>",
-        unsafe_allow_html=True,
-    )
+def nav_panel():
+    with st.container(key="navpanel"):
+        md(f"<div class='sp-brand'>{LOGO_SVG}Splicer</div>")
+        for key, label in SECTIONS:
+            st.button(label, key=f"nav_{key}", on_click=go, args=(key,),
+                      type="primary" if st.session_state["section"] == key else "tertiary",
+                      use_container_width=True)
+        with st.container(key="navstatus"):
+            models = ollama_models(ollama_root())
+            model_name = config.app.get("ollama_model_name", "")
+            if models is None:
+                ollama = ("off", "Ollama no responde")
+            elif not model_name:
+                ollama = ("warn", "Ollama sin modelo")
+            else:
+                ollama = ("ok", f"Ollama · {model_name}")
+            source = config.app.get("video_source", "pexels")
+            name = FREE_SOURCES.get(source, source)
+            if source_keys(source) and f"check_{source}" not in st.session_state:
+                # Una verificación por sesión de la fuente activa.
+                st.session_state[f"check_{source}"] = key_check.CHECKS[source](source_keys(source)[0])
+            check = st.session_state.get(f"check_{source}")
+            if not source_keys(source):
+                clips = ("off", f"{name} sin clave")
+            elif check is None:
+                clips = ("warn", f"{name} · clave guardada")
+            elif check.ok:
+                clips = ("ok", f"{name} verificado")
+            else:
+                clips = ("off", f"{name}: clave no válida")
+            md("<div class='sp-status'>" + "".join(
+                f"<div><span class='sp-dot {dot}'></span>{esc(text)}</div>"
+                for dot, text in (ollama, clips, ("ok", "Edge TTS · gratis"))) + "</div>")
 
 
 # ---------------------------------------------------------------------------
@@ -211,124 +258,126 @@ with st.sidebar:
 # ---------------------------------------------------------------------------
 
 def video_page():
-    head_left, head_right = st.columns([5, 2], vertical_alignment="bottom")
-    with head_left:
-        page_header("NUEVO VIDEO · 1920×1080")
-        subject = st.text_input("Título o tema del video", key="subject",
-                                placeholder="Título del video", label_visibility="collapsed")
-    actions = head_right.container()
-    st.markdown("<hr class='enc-rule'>", unsafe_allow_html=True)
+    with st.container(key="pagehead"):
+        head_l, head_r = st.columns([5, 2], vertical_alignment="bottom")
+        with head_l:
+            eyebrow("NUEVO VIDEO · 1920×1080")
+            subject = st.text_input("Título del video", key="subject", placeholder="Título del video",
+                                    label_visibility="collapsed")
+        save_col, gen_col = head_r.columns([1, 1.1])
 
     left, right = st.columns([3, 2], gap="large")
 
     with left:
-        with st.container(border=True):
-            top_l, top_r = st.columns([3, 2], vertical_alignment="center")
-            mode = top_l.segmented_control("Origen del guion", ["Mi guion", "Escribir con IA"],
-                                           default="Mi guion", label_visibility="collapsed")
-            script, paragraphs = "", 6
+        with st.container(border=True, key="card_script"):
+            with st.container(key="scripthead"):
+                h_l, h_r = st.columns([3, 2], vertical_alignment="center")
+                mode = h_l.segmented_control("Origen del guion", ["Mi guion", "Escribir con IA"],
+                                             default="Mi guion", key="mode",
+                                             label_visibility="collapsed")
+                meta = h_r.empty()
+            paragraphs = 6
             if mode == "Escribir con IA":
-                paragraphs = st.slider("Longitud (párrafos)", 1, 10, 6,
-                                       help="Para videos de 15–20 min es mejor pegar tu guion.")
-                if st.button("Escribir guion con Ollama", disabled=not subject):
-                    with st.spinner("Ollama está escribiendo…"):
-                        try:
-                            st.session_state["script"] = llm.generate_script(
-                                video_subject=subject, paragraph_number=paragraphs)
-                        except Exception as exc:
-                            st.error(f"No se pudo generar el guion: {exc}")
-                script = st.text_area("Guion", height=360,
-                                      key="script", label_visibility="collapsed",
-                                      placeholder="El guion de Ollama aparecerá aquí y podrás editarlo.")
-            else:
+                with st.container(key="aiopts"):
+                    a_l, a_r = st.columns([3, 2], vertical_alignment="bottom")
+                    paragraphs = a_l.slider("Longitud (párrafos)", 1, 10, 6,
+                                            help="Para videos de 15–20 min es mejor pegar tu guion.")
+                    if a_r.button("Escribir con Ollama", disabled=not subject,
+                                  use_container_width=True):
+                        with st.spinner("Ollama está escribiendo…"):
+                            try:
+                                st.session_state["script"] = llm.generate_script(
+                                    video_subject=subject, paragraph_number=paragraphs)
+                            except Exception as exc:
+                                st.error(f"No se pudo generar el guion: {exc}")
+            with st.container(key="scriptbody"):
                 script = st.text_area(
-                    "Guion", height=400, key="script", label_visibility="collapsed",
+                    "Guion", height=380, key="script", label_visibility="collapsed",
                     placeholder="Pega tu guion completo. Separa las ideas en párrafos: "
                                 "cada párrafo se ilustra con sus propios clips.")
             words = len(script.split())
-            top_r.markdown(
-                f"<div class='enc-meta' style='text-align:right'>{words:,} palabras · "
-                f"≈ {fmt_minutes(words / WORDS_PER_MINUTE * 60)}</div>".replace(",", "."),
+            meta.markdown(
+                f"<div class='sp-meta' style='text-align:right'>{words:,} palabras · ≈ "
+                f"{fmt_minutes(words / WORDS_PER_MINUTE * 60)}</div>".replace(",", "."),
                 unsafe_allow_html=True)
-            terms = st.session_state.get("last_terms") or []
-            if terms:
-                chips = "".join(f"<span class='enc-chip'>{esc(t)}</span>" for t in terms[:4])
-                more = f"<span class='enc-chip muted'>+ {len(terms) - 4} más</span>" if len(terms) > 4 else ""
-                st.markdown(f"<div class='enc-chips'><span class='label'>Clips por tramo:</span>"
-                            f"{chips}{more}</div>", unsafe_allow_html=True)
-            else:
-                st.markdown(f"<div class='enc-chips'><span class='label'>Clips por tramo:</span>"
-                            f"<span class='enc-chip muted'>se buscan al generar · "
-                            f"{len(split_for_terms(script)) if script.strip() else 0} tramos</span></div>",
-                            unsafe_allow_html=True)
+            with st.container(key="scriptfoot"):
+                terms = st.session_state.get("last_terms") or []
+                if terms:
+                    chips = "".join(f"<span class='sp-chip'>{esc(t)}</span>" for t in terms[:4])
+                    more = (f"<span class='sp-chip muted'>+ {len(terms) - 4} más</span>"
+                            if len(terms) > 4 else "")
+                else:
+                    tramos = len(split_for_terms(script)) if script.strip() else 0
+                    chips, more = f"<span class='sp-chip muted'>se buscan al generar · {tramos} tramos</span>", ""
+                md(f"<div class='sp-chips'><span class='label'>Clips por tramo:</span>{chips}{more}</div>")
 
     with right:
-        subtitles_on = st.session_state.get("subs_on", True)
-        sub_color = st.session_state.get("sub_color", "#FFFFFF")
-        sub_stroke = st.session_state.get("sub_stroke", "#000000")
-        sub_size = st.session_state.get("sub_size", 54)
-        sub_position = st.session_state.get("sub_position", "bottom")
         sample = next((s.strip() for s in script.replace("\n", ". ").split(".") if s.strip()), "")
         sample = (sample[:46] + "…") if len(sample) > 46 else (sample or subject or "Así se verán tus subtítulos")
-        if subtitles_on:
-            st.markdown(subtitle_preview(sample, sub_color, sub_stroke, sub_size, sub_position),
-                        unsafe_allow_html=True)
+        if st.session_state.get("subs_on", True):
+            md(subtitle_preview(sample, st.session_state.get("sub_color", "#FFFFFF"),
+                                st.session_state.get("sub_stroke", "#000000"),
+                                st.session_state.get("sub_size", 54),
+                                st.session_state.get("sub_position", "bottom")))
 
-        with st.container(border=True):
+        with st.container(border=True, key="card_1"):
+            t_l, t_r = st.columns([3, 2], vertical_alignment="center")
+            t_l.markdown("<div class='sp-card-title'>Voz</div>", unsafe_allow_html=True)
+            listen = t_r.button("▶ Escuchar", key="listen", use_container_width=True)
+            lang = config.ui.get("voice_lang", "es-")
             voices = edge_voices()
-            c1, c2 = st.columns([3, 2], vertical_alignment="bottom")
-            lang = c1.selectbox("Idioma de la voz", list(LANGS), format_func=LANGS.get)
-            filtered = voices if lang == "todos" else [v for v in voices if v.startswith(lang)]
+            filtered = [v for v in voices if lang == "todos" or v.startswith(lang)] or voices
             default_voice = next((i for i, v in enumerate(filtered) if "es-MX-Jorge" in v), 0)
-            preview_clicked = c2.button("▶ Escuchar", use_container_width=True)
-            voice_name = st.selectbox("Voz", filtered, index=default_voice, format_func=voice_label)
-            voice_rate = st.slider("Velocidad", 0.8, 1.4, 1.0, 0.05, format="%.2f×")
-            if preview_clicked:
-                sample_file = os.path.join(utils.storage_dir("temp", create=True), "encuadre-preview.mp3")
+            voice_name = st.selectbox("Voz", filtered, index=default_voice, format_func=voice_label,
+                                      label_visibility="collapsed")
+            value_row("Velocidad", f"{st.session_state.get('rate', 1.0):.2f}×")
+            voice_rate = st.slider("Velocidad", 0.8, 1.4, 1.0, 0.05, key="rate",
+                                   label_visibility="collapsed")
+            if listen:
+                sample_file = os.path.join(utils.storage_dir("temp", create=True), "splicer-preview.mp3")
                 with st.spinner("Generando muestra…"):
                     if voice.tts((script or subject or "Hola, así suena esta voz.")[:220],
                                  voice_name, voice_rate, sample_file):
                         st.audio(sample_file)
 
-        with st.container(border=True):
-            subtitles_on = st.toggle("Subtítulos", value=True, key="subs_on")
-            if subtitles_on:
-                fonts = sorted(f for f in os.listdir(utils.font_dir()) if f.endswith((".ttf", ".ttc")))
-                c1, c2 = st.columns(2)
-                font_name = c1.selectbox("Fuente", fonts,
-                                         index=fonts.index("BeVietnamPro-Bold.ttf")
-                                         if "BeVietnamPro-Bold.ttf" in fonts else 0)
-                position = c2.selectbox("Posición", list(POSITIONS), format_func=POSITIONS.get,
-                                        key="sub_position")
-                c1, c2, c3 = st.columns(3)
-                font_size = c1.number_input("Tamaño", 30, 120, 54, key="sub_size")
-                text_color = c2.color_picker("Texto", "#FFFFFF", key="sub_color")
-                stroke_color = c3.color_picker("Borde", "#000000", key="sub_stroke")
-            else:
-                font_name, position, font_size = "BeVietnamPro-Bold.ttf", "bottom", 54
-                text_color, stroke_color = "#FFFFFF", "#000000"
-
-        with st.container(border=True):
+        with st.container(border=True, key="card_2"):
             music_files = bgm_service.list_bgm_files()
-            st.markdown(f"<div class='enc-card-title'>Música de fondo"
-                        f"<span class='meta'>biblioteca local · {len(music_files)} pistas</span></div>",
-                        unsafe_allow_html=True)
+            md("<div class='sp-card-title'>Música de fondo<span class='meta'>biblioteca local</span></div>")
             music_choice = st.selectbox(
                 "Música", ["random", "none", "file", "upload"], label_visibility="collapsed",
-                format_func={"random": "Aleatoria", "none": "Sin música",
+                format_func={"random": f"Aleatoria · {len(music_files)} pistas", "none": "Sin música",
                              "file": "Elegir pista", "upload": "Subir mi pista"}.get)
             bgm_file = ""
             if music_choice == "file" and music_files:
-                bgm_file = st.selectbox("Pista", music_files, format_func=os.path.basename)
+                bgm_file = st.selectbox("Pista", music_files, format_func=os.path.basename,
+                                        label_visibility="collapsed")
             elif music_choice == "upload":
-                upload = st.file_uploader("Audio", type=["mp3", "wav", "m4a", "ogg"])
+                upload = st.file_uploader("Audio", type=["mp3", "wav", "m4a", "ogg"],
+                                          label_visibility="collapsed")
                 if upload is not None:
                     try:
                         bgm_file = bgm_service.save_bgm_upload(upload.name, upload)
                     except Exception as exc:
                         st.error(f"No se pudo usar ese audio: {exc}")
-            bgm_volume = st.slider("Volumen", 0.0, 1.0, 0.15, 0.05,
-                                   disabled=music_choice == "none", format="%.2f")
+            if music_choice != "none":
+                value_row("Volumen", f"{st.session_state.get('bgm_vol', 0.15) * 100:.0f}%")
+                bgm_volume = st.slider("Volumen", 0.0, 1.0, 0.15, 0.05, key="bgm_vol",
+                                       label_visibility="collapsed")
+            else:
+                bgm_volume = 0.0
+
+        with st.expander("Estilo de subtítulos"):
+            subtitles_on = st.toggle("Mostrar subtítulos", value=True, key="subs_on")
+            fonts = sorted(f for f in os.listdir(utils.font_dir()) if f.endswith((".ttf", ".ttc")))
+            c1, c2 = st.columns(2)
+            font_name = c1.selectbox("Fuente", fonts, index=fonts.index("BeVietnamPro-Bold.ttf")
+                                     if "BeVietnamPro-Bold.ttf" in fonts else 0, disabled=not subtitles_on)
+            position = c2.selectbox("Posición", list(POSITIONS), format_func=POSITIONS.get,
+                                    key="sub_position", disabled=not subtitles_on)
+            c1, c2, c3 = st.columns(3)
+            font_size = c1.number_input("Tamaño", 30, 120, 54, key="sub_size", disabled=not subtitles_on)
+            text_color = c2.color_picker("Texto", "#FFFFFF", key="sub_color", disabled=not subtitles_on)
+            stroke_color = c3.color_picker("Borde", "#000000", key="sub_stroke", disabled=not subtitles_on)
 
         with st.expander("Avanzado"):
             clip_seconds = st.slider("Duración máxima por clip (s)", 3, 15, 6,
@@ -337,16 +386,19 @@ def video_page():
                                  value=True)
 
     problems = missing_requirements()
-    ready = bool(subject.strip()) and not problems and (mode == "Escribir con IA" or script.strip())
-    with actions:
-        generate = st.button("Generar video", type="primary", disabled=not ready,
-                             use_container_width=True)
+    ready = bool(subject.strip()) and not problems and bool(script.strip())
+    if save_col.button("Guardar borrador", use_container_width=True):
+        with open(DRAFT_FILE, "w", encoding="utf-8") as fh:
+            json.dump({"subject": subject, "script": script}, fh, ensure_ascii=False)
+        st.toast("Borrador guardado")
+    generate = gen_col.button("Generar video", type="primary", key="generate", disabled=not ready,
+                              use_container_width=True)
     for problem in problems:
         st.warning(problem)
 
     if generate:
         terms = None
-        if script.strip() and ai_terms:
+        if ai_terms:
             chunks = split_for_terms(script)
             terms = []
             progress = st.progress(0.0, "Buscando referencias visuales para cada tramo…")
@@ -361,28 +413,17 @@ def video_page():
             st.session_state["last_terms"] = terms or []
 
         params = VideoParams(
-            video_subject=subject.strip(),
-            video_script=script.strip(),
-            video_terms=terms,
-            paragraph_number=paragraphs,
-            video_aspect=VideoAspect.landscape,
+            video_subject=subject.strip(), video_script=script.strip(), video_terms=terms,
+            paragraph_number=paragraphs, video_aspect=VideoAspect.landscape,
             video_source=config.app.get("video_source", "pexels"),
-            video_concat_mode=VideoConcatMode.sequential,
-            match_materials_to_script=True,
-            video_clip_duration=clip_seconds,
-            video_count=1,
-            voice_name=voice_name,
-            voice_rate=voice_rate,
-            subtitle_enabled=subtitles_on,
-            subtitle_position=position,
-            font_name=font_name,
-            font_size=int(font_size),
-            text_fore_color=text_color,
-            stroke_color=stroke_color,
+            video_concat_mode=VideoConcatMode.sequential, match_materials_to_script=True,
+            video_clip_duration=clip_seconds, video_count=1,
+            voice_name=voice_name, voice_rate=voice_rate,
+            subtitle_enabled=subtitles_on, subtitle_position=position, font_name=font_name,
+            font_size=int(font_size), text_fore_color=text_color, stroke_color=stroke_color,
             stroke_width=1.5,
             bgm_type="" if music_choice == "none" else ("custom" if bgm_file else "random"),
-            bgm_file=bgm_file,
-            bgm_volume=bgm_volume,
+            bgm_file=bgm_file, bgm_volume=bgm_volume,
             n_threads=max(2, (os.cpu_count() or 4) // 2),
         )
         st.session_state["video_task"] = webui_task.submit_generation(
@@ -392,15 +433,16 @@ def video_page():
     def task_panel():
         task_id = st.session_state.get("video_task")
         task = (sm.state.get_task(task_id) or {}) if task_id else None
-        st.markdown(pipeline_html(task), unsafe_allow_html=True)
+        md(pipeline_html(task))
         if not task:
             return
         state = task.get("state")
         if state == const.TASK_STATE_COMPLETE:
-            st.success("Video listo. Pasa a **Shorts 9:16** para sacar la versión vertical o los shorts.")
+            st.success("Video listo. Puedes sacarle la versión vertical o los shorts.")
             for path in task.get("videos") or []:
                 st.video(path)
-                st.markdown(f"<div class='enc-meta'>{esc(path)}</div>", unsafe_allow_html=True)
+                md(f"<div class='sp-meta'>{esc(path)}</div>")
+            st.button("Sacar shorts de este video", on_click=go, args=("shorts",))
         elif state == const.TASK_STATE_FAILED:
             st.error(f"Falló en «{task.get('failed_stage', '?')}»: {task.get('error', '')}")
         else:
@@ -416,25 +458,26 @@ def video_page():
 # ---------------------------------------------------------------------------
 
 def shorts_page():
-    page_header("DEL 16:9 AL 9:16", "Shorts y versión vertical")
-    st.markdown("<hr class='enc-rule'>", unsafe_allow_html=True)
-
+    page_head("DEL 16:9 AL 9:16", "Shorts y versión vertical")
     left, right = st.columns([3, 2], gap="large")
     source = None
     with left:
-        with st.container(border=True):
-            st.markdown("<div class='enc-card-title'>Video de origen</div>", unsafe_allow_html=True)
+        with st.container(border=True, key="card_3"):
+            md("<div class='sp-card-title'>Video de origen</div>")
             origin = st.segmented_control("Origen", ["Mis videos", "Subir un 16:9"], default="Mis videos",
                                           label_visibility="collapsed")
             if origin == "Mis videos":
                 sources = shorts.list_task_videos()
                 if not sources:
-                    st.caption("Aún no hay videos. Crea uno en **Video 16:9**.")
+                    md("<div class='sp-empty'>Aún no hay videos. Crea uno en <b>Video 16:9</b>.</div>")
                 else:
-                    source = st.selectbox("Video", sources, format_func=lambda s: s.label,
+                    wanted = st.session_state.get("shorts_source")
+                    index = next((i for i, s in enumerate(sources) if s.final_video == wanted), 0)
+                    source = st.selectbox("Video", sources, index=index, format_func=lambda s: s.label,
                                           label_visibility="collapsed")
             else:
-                upload = st.file_uploader("Video 16:9", type=["mp4", "mov", "mkv", "webm"])
+                upload = st.file_uploader("Video 16:9", type=["mp4", "mov", "mkv", "webm"],
+                                          label_visibility="collapsed")
                 if upload is not None:
                     folder = utils.storage_dir(os.path.join("shorts", "uploads"), create=True)
                     path = os.path.join(folder, f"{utils.md5(upload.name + str(upload.size))}.mp4")
@@ -453,8 +496,8 @@ def shorts_page():
                 st.video(source.final_video)
 
     with right:
-        with st.container(border=True):
-            st.markdown("<div class='enc-card-title'>Qué quieres sacar</div>", unsafe_allow_html=True)
+        with st.container(border=True, key="card_4"):
+            md("<div class='sp-card-title'>Qué quieres sacar</div>")
             output = st.segmented_control("Salida", ["Shorts", "Video completo 9:16"], default="Shorts",
                                           label_visibility="collapsed")
             framing = st.radio(
@@ -462,21 +505,24 @@ def shorts_page():
                 format_func={shorts.MODE_BLUR: "Completo con fondo desenfocado",
                              shorts.MODE_CROP: "Recorte a pantalla completa"}.get)
             if framing == shorts.MODE_CROP and source is not None:
-                if source.clean_video and source.srt_file:
-                    st.caption("Los subtítulos se vuelven a poner centrados para vertical.")
-                else:
-                    st.caption("Sin video limpio ni .srt: los subtítulos originales pueden quedar "
-                               "cortados por los lados.")
+                st.caption("Los subtítulos se vuelven a poner centrados para vertical."
+                           if source.clean_video and source.srt_file else
+                           "Sin video limpio ni .srt: los subtítulos originales pueden quedar cortados.")
             count, min_len, max_len, use_ai = 10, 30, 59, True
             if output == "Shorts":
-                count = st.slider("Número de shorts", 1, 20, 10)
-                min_len, max_len = st.slider("Duración de cada short (s)", 15, 90, (30, 59))
+                value_row("Número de shorts", str(st.session_state.get("n_shorts", 10)))
+                count = st.slider("Número de shorts", 1, 20, 10, key="n_shorts", label_visibility="collapsed")
+                lo, hi = st.session_state.get("len_shorts", (30, 59))
+                value_row("Duración de cada short", f"{lo}–{hi} s")
+                min_len, max_len = st.slider("Duración", 15, 90, (30, 59), key="len_shorts",
+                                             label_visibility="collapsed")
                 has_srt = bool(source and source.srt_file)
-                use_ai = st.toggle("Ollama elige los mejores momentos", value=has_srt,
-                                   disabled=not has_srt,
-                                   help="Necesita los subtítulos del video. Sin ellos, los cortes "
-                                        "se reparten a lo largo del video.")
-            bgm_volume = st.slider("Música en modo recorte", 0.0, 1.0, 0.15, 0.05, format="%.2f")
+                use_ai = st.toggle("Ollama elige los mejores momentos", value=has_srt, disabled=not has_srt,
+                                   help="Necesita los subtítulos del video. Sin ellos, los cortes se "
+                                        "reparten a lo largo del video.")
+            value_row("Música en modo recorte", f"{st.session_state.get('shorts_bgm', 0.15) * 100:.0f}%")
+            bgm_volume = st.slider("Música", 0.0, 1.0, 0.15, 0.05, key="shorts_bgm",
+                                   label_visibility="collapsed")
             create = st.button("Crear 9:16", type="primary", use_container_width=True,
                                disabled=source is None)
         if create and source is not None:
@@ -498,80 +544,167 @@ def shorts_page():
             st.progress(job.done / job.total if job.total else 0.02, job.message or "Preparando…")
         else:
             st.success(f"{len(job.outputs)} video(s) listos")
-            st.markdown(f"<div class='enc-meta'>{esc(job.output_dir)}</div>", unsafe_allow_html=True)
+            md(f"<div class='sp-meta'>{esc(job.output_dir)}</div>")
         cols = st.columns(5)
         for i, item in enumerate(job.outputs):
             with cols[i % 5]:
                 st.video(item["path"])
-                st.markdown(f"<div class='enc-clip-title'>{esc(item['title'])}</div>"
-                            f"<div class='enc-clip-meta'>{fmt_minutes(item['start'])} → "
-                            f"{fmt_minutes(item['end'])}</div>", unsafe_allow_html=True)
+                md(f"<div class='sp-clip-title'>{esc(item['title'])}</div>"
+                   f"<div class='sp-clip-meta'>{fmt_minutes(item['start'])} → {fmt_minutes(item['end'])}</div>")
 
     shorts_panel()
+
+
+# ---------------------------------------------------------------------------
+# Biblioteca
+# ---------------------------------------------------------------------------
+
+def pick_for_shorts(path: str):
+    st.session_state["shorts_source"] = path
+    go("shorts")
+
+
+def library_page():
+    page_head("TUS VIDEOS", "Biblioteca")
+    videos = shorts.list_task_videos(limit=60)
+    if not videos:
+        md("<div class='sp-empty'>Todavía no has generado videos. Empieza en <b>Video 16:9</b>.</div>")
+        return
+    cols = st.columns(3, gap="medium")
+    for i, item in enumerate(videos):
+        with cols[i % 3]:
+            with st.container(border=True, key=f"card_lib_{i}_5"):
+                st.video(item.final_video)
+                md(f"<div class='sp-clip-title'>{esc(item.topic or 'Sin título')}</div>"
+                   f"<div class='sp-clip-meta'>{esc(item.label.split(' · ')[-1])}</div>")
+                st.button("Sacar shorts", key=f"lib_{i}", on_click=pick_for_shorts,
+                          args=(item.final_video,), use_container_width=True)
 
 
 # ---------------------------------------------------------------------------
 # Ajustes
 # ---------------------------------------------------------------------------
 
+def _persist(changes: dict, section: str = "app"):
+    """Guarda en config.toml al momento: la app recuerda los ajustes entre sesiones."""
+    save_settings(section, changes)
+    st.session_state["settings_saved_at"] = time.strftime("%H:%M:%S")
+
+
+def _save_key(provider: str):
+    raw = st.session_state.get(f"key_{provider}", "")
+    keys = [k.strip() for k in raw.replace("\n", ",").split(",") if k.strip()]
+    _persist({f"{provider}_api_keys": keys})
+    st.session_state[f"check_{provider}"] = (key_check.CHECKS[provider](keys[0]) if keys else None)
+    if keys and st.session_state[f"check_{provider}"].ok and not source_keys(config.app.get("video_source", "")):
+        # Primera clave válida: úsala como fuente si la actual no tiene clave.
+        _persist({"video_source": provider})
+        st.session_state["set_source"] = provider
+
+
+def _verify_key(provider: str):
+    keys = source_keys(provider)
+    st.session_state[f"check_{provider}"] = key_check.CHECKS[provider](keys[0]) if keys else None
+
+
+def _save_ollama():
+    _persist({"llm_provider": "ollama",
+              "ollama_base_url": st.session_state.get("set_ollama_url", "").strip(),
+              "ollama_model_name": (st.session_state.get("set_ollama_model") or "").strip()})
+    ollama_models.clear()
+
+
+def _status_line(result, saved: bool) -> str:
+    if result is None:
+        return ("<div class='sp-meta'><span class='sp-dot warn'></span>Guardada · sin verificar</div>"
+                if saved else "<div class='sp-meta'><span class='sp-dot off'></span>Sin clave</div>")
+    dot = "ok" if result.ok else "off"
+    prefix = "Guardada y verificada · " if result.ok else "Guardada, pero no funciona · "
+    return f"<div class='sp-meta'><span class='sp-dot {dot}'></span>{esc(prefix + result.message)}</div>"
+
+
 def settings_page():
-    page_header("CONFIGURACIÓN · TODO GRATIS", "Ajustes")
-    st.markdown("<hr class='enc-rule'>", unsafe_allow_html=True)
+    page_head("CONFIGURACIÓN · TODO GRATIS", "Ajustes")
+    saved_at = st.session_state.get("settings_saved_at")
+    md("<div class='sp-meta'>Los cambios se guardan solos en tu equipo"
+       + (f" · último guardado {esc(saved_at)}" if saved_at else "") + "</div>")
+
+    # Valores iniciales desde config.toml (solo la primera vez en la sesión).
+    st.session_state.setdefault("set_ollama_url", config.app.get("ollama_base_url", ""))
+    st.session_state.setdefault("set_ollama_model", config.app.get("ollama_model_name", ""))
+    st.session_state.setdefault("set_source", config.app.get("video_source", "pexels")
+                                if config.app.get("video_source") in FREE_SOURCES else "pexels")
+    st.session_state.setdefault("set_lang", config.ui.get("voice_lang", "es-"))
+    st.session_state.setdefault("set_subs", config.app.get("subtitle_provider", "edge")
+                                if config.app.get("subtitle_provider") in ("edge", "whisper") else "edge")
+    for provider in FREE_SOURCES:
+        st.session_state.setdefault(f"key_{provider}", ", ".join(source_keys(provider)))
+        # Verifica una vez por sesión las claves ya guardadas.
+        if f"check_{provider}" not in st.session_state:
+            st.session_state[f"check_{provider}"] = (
+                key_check.CHECKS[provider](source_keys(provider)[0]) if source_keys(provider) else None)
+
     c1, c2 = st.columns(2, gap="large")
     with c1:
-        with st.container(border=True):
-            st.markdown("<div class='enc-card-title'>Ollama<span class='meta'>guion · referencias · "
-                        "shorts</span></div>", unsafe_allow_html=True)
-            base_url = st.text_input("URL", config.app.get("ollama_base_url", ""),
-                                     placeholder=config.get_default_ollama_base_url())
-            models = ollama_models(ollama_root(base_url))
-            current = config.app.get("ollama_model_name", "")
+        with st.container(border=True, key="card_6"):
+            md("<div class='sp-card-title'>Ollama<span class='meta'>guion · referencias · shorts</span></div>")
+            st.text_input("URL", key="set_ollama_url", on_change=_save_ollama,
+                          placeholder=config.get_default_ollama_base_url())
+            models = ollama_models(ollama_root(st.session_state["set_ollama_url"])) or []
+            current = st.session_state["set_ollama_model"]
             if models:
-                model = st.selectbox("Modelo", models,
-                                     index=models.index(current) if current in models else 0)
-                st.markdown(f"<div class='enc-meta'><span class='dot ok' style='display:inline-block;"
-                            f"width:7px;height:7px;border-radius:50%;background:#1E8A4C;margin-right:8px'>"
-                            f"</span>Conectado · {len(models)} modelos</div>", unsafe_allow_html=True)
+                if current not in models:
+                    st.session_state["set_ollama_model"] = models[0]
+                    _save_ollama()
+                st.selectbox("Modelo", models, key="set_ollama_model", on_change=_save_ollama)
             else:
-                model = st.text_input("Modelo", current, placeholder="llama3.1:8b")
-                st.caption("No encuentro Ollama. ¿Está abierto? (`ollama serve`)")
-        with st.container(border=True):
-            st.markdown("<div class='enc-card-title'>Subtítulos</div>", unsafe_allow_html=True)
-            sub_provider = st.radio(
-                "Motor", ["edge", "whisper"], horizontal=True, label_visibility="collapsed",
-                index=0 if config.app.get("subtitle_provider", "edge") == "edge" else 1,
-                format_func={"edge": "Edge (rápido)", "whisper": "Whisper local (más preciso)"}.get)
+                st.text_input("Modelo", key="set_ollama_model", on_change=_save_ollama,
+                              placeholder="llama3.1:8b")
+            result = key_check.check_ollama(ollama_root(st.session_state["set_ollama_url"]),
+                                            st.session_state["set_ollama_model"])
+            md(f"<div class='sp-meta'><span class='sp-dot {'ok' if result.ok else 'off'}'></span>"
+               f"{esc(result.message)}</div>")
+            if not result.ok:
+                st.button("Volver a comprobar", key="recheck_ollama", on_click=ollama_models.clear)
+
+        with st.container(border=True, key="card_7"):
+            md("<div class='sp-card-title'>Voz y subtítulos</div>")
+            st.selectbox("Idioma de las voces", list(LANGS), format_func=LANGS.get, key="set_lang",
+                         on_change=lambda: _persist({"voice_lang": st.session_state["set_lang"]}, "ui"))
+            st.radio("Motor de subtítulos", ["edge", "whisper"], horizontal=True, key="set_subs",
+                     format_func={"edge": "Edge (rápido)", "whisper": "Whisper local (más preciso)"}.get,
+                     on_change=lambda: _persist({"subtitle_provider": st.session_state["set_subs"]}))
+
     with c2:
-        with st.container(border=True):
-            st.markdown("<div class='enc-card-title'>Banco de clips<span class='meta'>claves gratuitas"
-                        "</span></div>", unsafe_allow_html=True)
-            current_source = config.app.get("video_source", "pexels")
-            source_key = st.radio("Fuente", list(FREE_SOURCES), horizontal=True,
-                                  index=list(FREE_SOURCES).index(current_source)
-                                  if current_source in FREE_SOURCES else 0,
-                                  format_func=FREE_SOURCES.get)
-            pexels_keys = st.text_input("Clave Pexels", ", ".join(source_keys("pexels")),
-                                        type="password", help="Gratis en pexels.com/api")
-            pixabay_keys = st.text_input("Clave Pixabay", ", ".join(source_keys("pixabay")),
-                                         type="password", help="Gratis en pixabay.com/api/docs")
-            coverr_keys = st.text_input("Clave Coverr", ", ".join(source_keys("coverr")),
-                                        type="password", help="Gratis en coverr.co/developers")
-
-    if st.button("Guardar ajustes", type="primary"):
-        save_settings({
-            "llm_provider": "ollama",
-            "ollama_base_url": base_url.strip(),
-            "ollama_model_name": (model or "").strip(),
-            "subtitle_provider": sub_provider,
-            "video_source": source_key,
-            "pexels_api_keys": [k.strip() for k in pexels_keys.split(",") if k.strip()],
-            "pixabay_api_keys": [k.strip() for k in pixabay_keys.split(",") if k.strip()],
-            "coverr_api_keys": [k.strip() for k in coverr_keys.split(",") if k.strip()],
-        })
-        ollama_models.clear()
-        st.toast("Ajustes guardados")
-        time.sleep(0.4)
-        st.rerun()
+        with st.container(border=True, key="card_8"):
+            md("<div class='sp-card-title'>Banco de clips<span class='meta'>claves gratuitas</span></div>")
+            st.radio("Fuente de clips para tus videos", list(FREE_SOURCES), horizontal=True, key="set_source",
+                     format_func=FREE_SOURCES.get,
+                     on_change=lambda: _persist({"video_source": st.session_state["set_source"]}))
+            help_urls = {"pexels": "pexels.com/api", "pixabay": "pixabay.com/api/docs",
+                         "coverr": "coverr.co/developers"}
+            for provider, name in FREE_SOURCES.items():
+                st.text_input(f"Clave {name}", key=f"key_{provider}", type="password",
+                              on_change=_save_key, args=(provider,),
+                              help=f"Gratis en {help_urls[provider]}. Pega la clave y pulsa Enter.")
+                s_l, s_r = st.columns([4, 1], vertical_alignment="center")
+                s_l.markdown(_status_line(st.session_state.get(f"check_{provider}"),
+                                          bool(source_keys(provider))), unsafe_allow_html=True)
+                if source_keys(provider):
+                    s_r.button("Verificar", key=f"verify_{provider}", on_click=_verify_key,
+                               args=(provider,), use_container_width=True)
 
 
-{"Video 16:9": video_page, "Shorts 9:16": shorts_page, "Ajustes": settings_page}[section]()
+# ---------------------------------------------------------------------------
+# Composición: menú fijo + contenido
+# ---------------------------------------------------------------------------
+
+PAGES = {"video": video_page, "shorts": shorts_page, "library": library_page, "settings": settings_page}
+
+with st.container(key="shell"):
+    nav_col, main_col = st.columns([1, 5.4], gap="small")
+    with nav_col:
+        nav_panel()
+    with main_col:
+        with st.container(key="mainpanel"):
+            PAGES[st.session_state["section"]]()

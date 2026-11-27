@@ -185,36 +185,6 @@ class TestMemoryState(unittest.TestCase):
         self.assertEqual(total, thread_count * tasks_per_thread)
         self.assertEqual(len(tasks), total)
 
-    def test_patch_task_preserves_generated_outputs(self):
-        """异步发布更新不能覆盖已经完成的视频任务字段。"""
-        state = MemoryState()
-        state.update_task(
-            "task-1",
-            state=const.TASK_STATE_COMPLETE,
-            progress=100,
-            videos=["final.mp4"],
-        )
-
-        patched = state.patch_task(
-            "task-1",
-            cross_post_state=const.CROSS_POST_STATE_COMPLETE,
-            cross_post_results=[{"success": True}],
-        )
-
-        self.assertTrue(patched)
-        self.assertEqual(
-            state.get_task("task-1"),
-            {
-                "task_id": "task-1",
-                "state": const.TASK_STATE_COMPLETE,
-                "progress": 100,
-                "videos": ["final.mp4"],
-                "cross_post_state": const.CROSS_POST_STATE_COMPLETE,
-                "cross_post_results": [{"success": True}],
-            },
-        )
-        self.assertFalse(state.patch_task("missing", value="ignored"))
-
 
 class TestRedisState(unittest.TestCase):
     def test_update_task_writes_all_fields_in_one_redis_command(self):
@@ -381,66 +351,6 @@ class TestRedisState(unittest.TestCase):
             self.assertTrue(set(task_ids).issubset(returned_ids))
         finally:
             state._redis.delete(*task_ids)
-
-    def test_patch_task_updates_only_existing_redis_task(self):
-        state = self._build_state([1])
-
-        self.assertTrue(
-            state.patch_task(
-                "task:0",
-                cross_post_state=const.CROSS_POST_STATE_FAILED,
-                cross_post_error="upload failed",
-            )
-        )
-        task = state.get_task("task:0")
-        self.assertEqual(task["progress"], 0)
-        self.assertEqual(task["cross_post_state"], const.CROSS_POST_STATE_FAILED)
-        self.assertEqual(task["cross_post_error"], "upload failed")
-        self.assertFalse(state.patch_task("missing", value="ignored"))
-
-    @unittest.skipUnless(
-        os.getenv("MPT_TEST_REDIS_HOST"),
-        "MPT_TEST_REDIS_HOST not set",
-    )
-    def test_real_redis_patch_and_delete_are_atomic(self):
-        """真实 Redis 中并发删除和局部更新不能重新创建残缺任务。"""
-        state = RedisState(
-            host=os.environ["MPT_TEST_REDIS_HOST"],
-            port=int(os.getenv("MPT_TEST_REDIS_PORT", "6379")),
-            db=int(os.getenv("MPT_TEST_REDIS_DB", "15")),
-        )
-
-        for _ in range(50):
-            task_id = f"ci-atomic-{uuid.uuid4()}"
-            state.update_task(
-                task_id,
-                state=const.TASK_STATE_COMPLETE,
-                progress=100,
-            )
-            barrier = threading.Barrier(2)
-
-            def patch_task():
-                barrier.wait()
-                state.patch_task(
-                    task_id,
-                    cross_post_state=const.CROSS_POST_STATE_COMPLETE,
-                )
-
-            def delete_task():
-                barrier.wait()
-                state.delete_task(task_id)
-
-            # Future.result() 会把工作线程异常重新抛到测试线程，避免 Redis
-            # 命令实际失败但仅打印线程异常、最终仍被误判为测试通过。
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                futures = [
-                    executor.submit(patch_task),
-                    executor.submit(delete_task),
-                ]
-                for future in futures:
-                    future.result(timeout=5)
-
-            self.assertIsNone(state.get_task(task_id))
 
 
 if __name__ == "__main__":

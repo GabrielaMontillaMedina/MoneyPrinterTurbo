@@ -87,59 +87,6 @@ class TestSubtitleBackgroundSettings(unittest.TestCase):
         # 因为 mask 顶部从 12px 开始，所以 TextClip 本身需要向上移动到 18px。
         self.assertEqual(y, 18)
 
-    def test_detects_indistinguishable_subtitle_colors(self):
-        invisible_params = VideoParams(
-            video_subject="subtitle color validation",
-            text_fore_color="#000000",
-            text_background_color="#000000",
-            stroke_color="#000000",
-            stroke_width=1.5,
-        )
-        different_outline_params = VideoParams(
-            video_subject="subtitle color validation",
-            text_fore_color="#000000",
-            text_background_color="#000000",
-            stroke_color="#FFFFFF",
-            stroke_width=1.5,
-        )
-        background_disabled_params = VideoParams(
-            video_subject="subtitle color validation",
-            text_fore_color="#000000",
-            text_background_color=False,
-            stroke_color="#000000",
-            stroke_width=1.5,
-        )
-
-        self.assertTrue(
-            video.subtitle_colors_are_indistinguishable(invisible_params)
-        )
-        self.assertTrue(
-            video.subtitle_colors_are_indistinguishable(different_outline_params)
-        )
-        self.assertFalse(
-            video.subtitle_colors_are_indistinguishable(background_disabled_params)
-        )
-
-    def test_detects_font_without_chinese_glyphs(self):
-        fonts_dir = (
-            Path(__file__).parent.parent.parent / "resource" / "fonts"
-        )
-
-        self.assertFalse(
-            video.subtitle_font_supports_text(
-                str(fonts_dir / "BeVietnamPro-Bold.ttf"), "人工智能改变生活"
-            )
-        )
-        self.assertTrue(
-            video.subtitle_font_supports_text(
-                str(fonts_dir / "MicrosoftYaHeiBold.ttc"), "人工智能改变生活"
-            )
-        )
-        self.assertTrue(
-            video.subtitle_font_supports_text(
-                str(fonts_dir / "BeVietnamPro-Bold.ttf"), "Artificial intelligence"
-            )
-        )
 
     def test_wrap_text_keeps_closing_punctuation_with_text(self):
         """

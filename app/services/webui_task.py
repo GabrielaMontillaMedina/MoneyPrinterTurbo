@@ -32,18 +32,6 @@ _MAX_LOG_TASKS = 20
 _MAX_LOG_RECORDS_PER_TASK = 1000
 _submission_lock = threading.RLock()
 _active_submissions: dict[str, str] = {}
-TASK_LOG_REFRESH_INTERVAL_SECONDS = 0.5
-
-
-def is_generation_active(task_id: str) -> bool:
-    """以后台预占名额为准，覆盖入队及状态发布之间的窗口。"""
-    with _submission_lock:
-        return task_id in _active_submissions.values()
-
-
-def has_active_generations() -> bool:
-    with _submission_lock:
-        return bool(_active_submissions)
 
 
 def _submission_signature(params, preview):

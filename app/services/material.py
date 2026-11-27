@@ -736,33 +736,6 @@ def search_videos_coverr(
     return []
 
 
-def _get_downloaded_video_duration(video_path: str) -> float:
-    """Read the usable duration from the downloaded media file."""
-    clip = None
-    try:
-        clip = VideoFileClip(video_path)
-        duration = float(clip.duration or 0)
-    except Exception as exc:
-        raise ValueError(
-            f"downloaded video duration could not be measured: {video_path}"
-        ) from exc
-    finally:
-        if clip is not None:
-            try:
-                clip.close()
-            except Exception as close_error:
-                logger.warning(
-                    "failed to close downloaded video after duration probe: "
-                    f"path={video_path}, error={type(close_error).__name__}, "
-                    f"detail={close_error}"
-                )
-    if not math.isfinite(duration) or duration <= 0:
-        raise ValueError(
-            f"downloaded video duration is not positive and finite: {video_path}"
-        )
-    return duration
-
-
 # requests 流式下载期间不产生任何日志。慢速网络下单个 4K 素材要下载数分钟，
 # 任务看起来像卡死。超过这个间隔仍未下完时记录已下载大小和速度；间隔内
 # 完成的小文件不产生额外日志，避免刷屏。

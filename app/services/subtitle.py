@@ -1,6 +1,5 @@
 import json
 import os.path
-import tempfile
 import threading
 from timeit import default_timer as timer
 
@@ -187,24 +186,6 @@ def create(
     write_subtitle_file(subtitle_file, sub)
     if log_details:
         logger.info(f"subtitle file created: {subtitle_file}")
-
-
-def transcribe_audio_bytes(audio_bytes: bytes) -> str:
-    """Transcribe in-memory WAV audio and remove every temporary artifact."""
-    if not isinstance(audio_bytes, bytes) or not audio_bytes:
-        return ""
-
-    with tempfile.TemporaryDirectory(prefix="whisper-transcript-") as temp_dir:
-        audio_file = os.path.join(temp_dir, "reference.wav")
-        subtitle_file = os.path.join(temp_dir, "reference.srt")
-        with open(audio_file, "wb") as output:
-            output.write(audio_bytes)
-
-        create_result = create(audio_file, subtitle_file, log_details=False)
-        if create_result in (None, "") and not os.path.isfile(subtitle_file):
-            return ""
-        subtitle_items = file_to_subtitles(subtitle_file)
-        return " ".join(item[2].strip() for item in subtitle_items if item[2].strip())
 
 
 def levenshtein_distance(s1, s2):

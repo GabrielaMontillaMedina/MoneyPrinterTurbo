@@ -4,7 +4,6 @@ import re
 import unicodedata
 from contextlib import contextmanager
 from contextvars import ContextVar
-from time import perf_counter
 from typing import List, Literal
 
 from loguru import logger
@@ -185,17 +184,6 @@ def _extract_chat_completion_text(response, llm_provider: str) -> str:
     return _normalize_text_response(content, llm_provider)
 
 
-def _get_response_field(value, key: str):
-    """兼容 dict 和 SDK 响应对象的字段读取。"""
-    if isinstance(value, dict):
-        return value.get(key)
-
-    try:
-        return value[key]
-    except (KeyError, TypeError, AttributeError):
-        return getattr(value, key, None)
-
-
 def _sdk_transport_options(request_timeout, max_retries) -> dict:
     """把可选的超时/重试约束转换为 OpenAI SDK 客户端构造参数。
 
@@ -341,41 +329,6 @@ def _generate_response(
                     logger.warning(
                         f"could not close LLM transport: {type(cleanup_error).__name__}"
                     )
-
-
-def test_connection() -> tuple[bool, str, float]:
-    """
-    使用当前 Provider 配置发起一次最小请求，验证实际生成链路是否可用。
-
-    连接测试直接复用 `_generate_response()`，因此会覆盖 API Key、Base URL、
-    模型名称和 Provider 专用字段，但不会进入脚本生成的重试逻辑，也不会发送
-    用户的视频主题或文案。请求使用有界的短超时并禁用 SDK 自动重试：端点
-    不可达（代理、防火墙或 DNS 故障）时快速失败，并附上排查方向，而不是
-    挂起数分钟后只留下 "Request timed out."（issue #1642）。返回值依次为
-    成功状态、错误信息和请求耗时。
-    """
-    started_at = perf_counter()
-    response = _generate_response(
-        prompt="Reply with exactly: OK",
-        request_timeout=LLM_CONNECTION_TEST_TIMEOUT_SECONDS,
-        max_retries=LLM_CONNECTION_TEST_MAX_RETRIES,
-    )
-    elapsed = perf_counter() - started_at
-
-    if not response:
-        error_message = "LLM returned an empty response"
-        logger.warning(f"llm connection test failed: {error_message}")
-        return False, error_message, elapsed
-
-    if response.startswith("Error:"):
-        error_message = _explain_connection_test_failure(
-            response.removeprefix("Error:").strip()
-        )
-        logger.warning(f"llm connection test failed: {error_message}")
-        return False, error_message, elapsed
-
-    logger.info(f"llm connection test succeeded, elapsed: {elapsed:.2f}s")
-    return True, "", elapsed
 
 
 def _limit_script_text(text: str | None, max_length: int, field_name: str) -> str:

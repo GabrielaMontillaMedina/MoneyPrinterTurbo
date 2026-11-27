@@ -90,20 +90,6 @@ def _pending_update_key(config_section, key):
     return id(config_section), key
 
 
-def update_config_nonblocking(config_section, key, value):
-    """
-    非阻塞更新 WebUI 的运行期配置。
-
-    视频生成会持有 ``runtime_config_lock``，确保同一任务不会在执行中途切换
-    Provider、密钥或语音配置。Streamlit 控件发生变化时不能等待这把长任务锁，
-    否则浏览器会表现为页面冻结。锁空闲时立即更新；锁繁忙时只保留每个配置项
-    的最新值，并在当前任务释放锁时统一应用。
-
-    返回 True 表示值已经生效，False 表示已进入待更新队列。
-    """
-    return update_config_values_nonblocking(config_section, {key: value})
-
-
 def update_config_values_nonblocking(config_section, changes):
     """将同一次操作的关联字段一起排队，避免并发应用时拆散配置。"""
     # 所有更新都先进入同一队列，再尝试获取配置锁。这样多个页面同时修改同一
@@ -131,44 +117,6 @@ def update_config_values_nonblocking(config_section, changes):
             config_section.get(key, _MISSING) == value
             for key, value in changes.items()
         )
-    finally:
-        _config_save_lock.release()
-
-
-def update_logging_options(level, log_requests):
-    """串行发布运行期快照与持久化意图，不等待生成任务的长配置锁。"""
-    from app.utils.logging_utils import get_logging_options, set_logging_options
-
-    with _diagnostics_update_lock:
-        set_logging_options(level, log_requests)
-        level, log_requests = get_logging_options()
-        return update_config_values_nonblocking(
-            diagnostics, {"log_level": level, "log_requests": log_requests}
-        )
-
-
-def delete_config_nonblocking(config_section, key):
-    """
-    非阻塞删除 WebUI 配置项。
-
-    “使用默认值”需要真正移除配置项，而不是写入空字符串。视频任务占用配置
-    锁时，删除意图会覆盖同一配置项之前排队的更新，并在任务结束后执行。
-    """
-    with _pending_config_lock:
-        _pending_config_updates[_pending_update_key(config_section, key)] = (
-            config_section,
-            key,
-            _DELETE,
-        )
-
-    acquired = _config_save_lock.acquire(blocking=False)
-    if not acquired:
-        _schedule_deferred_config_flush()
-        return False
-
-    try:
-        _apply_pending_config_updates_locked()
-        return key not in config_section
     finally:
         _config_save_lock.release()
 
@@ -317,26 +265,6 @@ def runtime_config_lock():
             yield
         finally:
             _flush_pending_config_locked(suppress_save_errors=True)
-
-
-@contextmanager
-def try_runtime_config_lock():
-    """
-    尝试获取运行期配置锁，并立即返回是否成功。
-
-    WebUI 试听属于用户主动触发的短操作，不应在后台视频任务持锁时等待数分钟。
-    调用方可以在未获取锁时就近提示用户稍后重试；成功获取后仍能保证试听期间
-    Provider、密钥和模型配置不会被其它会话修改。
-    """
-    acquired = _config_save_lock.acquire(blocking=False)
-    try:
-        if acquired:
-            _flush_pending_config_locked(suppress_save_errors=True)
-        yield acquired
-    finally:
-        if acquired:
-            _flush_pending_config_locked(suppress_save_errors=True)
-            _config_save_lock.release()
 
 
 def is_running_in_container(
@@ -490,7 +418,6 @@ def _load_toml_config(config_path: str):
             f"path={config_path}, error={type(exc).__name__}: {exc}"
         )
         raise
-
 
 
 def _initialize_config_from_example(example_file):

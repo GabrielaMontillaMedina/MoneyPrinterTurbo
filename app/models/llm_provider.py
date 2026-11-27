@@ -209,15 +209,3 @@ def get_llm_provider(provider_id: str) -> LLMProviderSpec | None:
     return LLM_PROVIDERS.get((provider_id or "").lower())
 
 
-def normalize_provider_override(value: str | None, default_value: str | None) -> str:
-    """
-    只保留与 Registry 默认值不同的用户覆盖值。
-
-    WebUI 需要把默认值展示在输入框中，但不能因此把默认值固化到 config.toml；
-    否则后续升级 Registry 默认模型或地址时，旧配置会继续覆盖新默认值。
-    """
-    normalized_value = (value or "").strip()
-    normalized_default = (default_value or "").strip()
-    if normalized_value == normalized_default:
-        return ""
-    return normalized_value
