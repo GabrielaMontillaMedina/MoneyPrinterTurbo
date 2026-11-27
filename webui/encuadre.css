@@ -1,0 +1,138 @@
+/* =============================================================================
+   Encuadre — grafito y cobalto
+   -----------------------------------------------------------------------------
+   Neutros ligeramente cálidos para que los fotogramas (siempre de color) sean
+   lo más vivo de la pantalla, y un único acento cobalto para "acción".
+   Contrastes medidos sobre --paper (#F4F4F1) y --surface (#FFFFFF):
+     --ink      #111111  18.1:1   texto principal
+     --ink-2    #55554F   7.0:1   texto secundario
+     --ink-3    #6B6B66   5.0:1   metadatos, números
+     --accent   #2547D0   6.8:1   botones, enlaces, estado activo
+   ========================================================================== */
+:root {
+  --paper: #F4F4F1;      /* fondo de la app */
+  --surface: #FFFFFF;    /* tarjetas */
+  --sunken: #F1F1EC;     /* pistas de segmentos, chips neutros */
+  --line: #DEDED8;       /* bordes */
+  --line-soft: #ECECE7;  /* divisores internos */
+  --ink: #111111;
+  --ink-2: #55554F;
+  --ink-3: #6B6B66;
+  --accent: #2547D0;     /* cobalto */
+  --accent-hover: #1F3FBF;
+  --accent-press: #142C8C;
+  --accent-tint: #EEF1FC;
+  --ok: #1E8A4C;
+  --warn: #B45309;
+  --error: #C0362C;
+  --stage: #111111;      /* marco de vista previa de video */
+  --mono: 'JetBrains Mono', ui-monospace, monospace;
+}
+
+/* ---- Base ---------------------------------------------------------------- */
+header[data-testid="stHeader"], [data-testid="stToolbar"], [data-testid="stDecoration"],
+footer, #MainMenu { display: none !important; }
+.block-container { padding-top: 1.75rem !important; padding-bottom: 3rem !important; max-width: 1280px; }
+h1, h2, h3 { letter-spacing: -0.03em; }
+
+/* ---- Barra lateral ------------------------------------------------------- */
+section[data-testid="stSidebar"] { border-right: 1px solid var(--line); }
+section[data-testid="stSidebar"] > div { padding-top: 1.25rem; }
+.enc-brand { display: flex; align-items: center; gap: 10px; font-size: 19px; font-weight: 700;
+  letter-spacing: -0.02em; margin: 0 0 1.5rem 0.25rem; }
+.enc-brand .frame { width: 22px; height: 16px; border: 2px solid var(--ink); border-radius: 3px;
+  box-sizing: border-box; position: relative; }
+.enc-brand .frame::after { content: ""; position: absolute; left: 3px; top: 3px; width: 8px; height: 6px;
+  background: var(--accent); }
+
+/* Navegación: el radio se ve como lista de secciones */
+.st-key-nav [role="radiogroup"] { gap: 4px; flex-direction: column; }
+.st-key-nav label[data-baseweb="radio"] { margin: 0; padding: 10px 12px; border-radius: 8px; width: 100%;
+  box-sizing: border-box; cursor: pointer; }
+.st-key-nav label[data-baseweb="radio"] > div:first-child { display: none; }
+.st-key-nav label[data-baseweb="radio"] p { font-weight: 500; font-size: 14px; color: #3D3D3A; }
+.st-key-nav label[data-baseweb="radio"]:has(input:checked) { background: var(--ink); }
+.st-key-nav label[data-baseweb="radio"]:has(input:checked) p { color: #FFFFFF; font-weight: 600; }
+.st-key-nav label[data-baseweb="radio"]:not(:has(input:checked)):hover { background: var(--sunken); }
+
+.enc-status { display: flex; flex-direction: column; gap: 8px; font-size: 12px; color: var(--ink-2);
+  margin-top: 2rem; padding: 0 0.25rem; }
+.enc-status span.dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 8px; }
+.dot.ok { background: var(--ok); } .dot.off { background: var(--error); } .dot.warn { background: var(--warn); }
+
+/* ---- Cabecera de página -------------------------------------------------- */
+.enc-eyebrow { font-family: var(--mono); font-size: 12px; color: var(--ink-2); letter-spacing: 0.04em;
+  margin-bottom: 2px; }
+.enc-title { margin: 0 !important; font-size: 34px !important; font-weight: 600 !important;
+  letter-spacing: -0.03em; line-height: 1.15 !important; padding: 0 !important; }
+.st-key-subject input { font-size: 30px !important; font-weight: 600 !important; letter-spacing: -0.03em;
+  background: transparent !important; padding-left: 0 !important; }
+.st-key-subject [data-baseweb="input"], .st-key-subject [data-baseweb="base-input"] {
+  border-color: transparent !important; background: transparent !important; }
+.st-key-subject [data-baseweb="input"]:focus-within { border-bottom: 2px solid var(--accent) !important;
+  border-radius: 0 !important; }
+.enc-rule { border: 0; border-top: 1px solid var(--line); margin: 0.25rem 0 1rem; }
+
+/* ---- Tarjetas ------------------------------------------------------------ */
+[data-testid="stVerticalBlockBorderWrapper"] { background: var(--surface); border-radius: 12px !important; }
+.enc-card-title { display: flex; justify-content: space-between; align-items: center; font-size: 13px;
+  font-weight: 600; margin-bottom: 2px; }
+.enc-card-title .meta { font-family: var(--mono); font-weight: 400; font-size: 12px; color: var(--ink-2); }
+.enc-meta { font-family: var(--mono); font-size: 12px; color: var(--ink-2); }
+
+/* Área de guion: sin caja, se integra en la tarjeta */
+.st-key-script textarea { font-size: 16px !important; line-height: 1.7 !important; color: #222220 !important; }
+
+/* Chips de referencias */
+.enc-chips { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.enc-chips .label { font-size: 12px; color: var(--ink-2); margin-right: 4px; }
+.enc-chip { font-family: var(--mono); font-size: 12px; padding: 5px 10px; border-radius: 999px;
+  background: var(--accent-tint); color: var(--accent-hover); }
+.enc-chip.muted { background: var(--sunken); color: var(--ink-2); }
+
+/* ---- Vista previa 16:9 --------------------------------------------------- */
+.enc-preview { position: relative; aspect-ratio: 16 / 9; border-radius: 12px; overflow: hidden;
+  background: var(--stage); display: flex; justify-content: center; box-sizing: border-box; margin-bottom: 1rem; }
+.enc-preview::before { content: ""; position: absolute; inset: 0;
+  background: repeating-linear-gradient(135deg, #1C1C1C 0 14px, #222222 14px 28px); }
+.enc-preview .tag { position: absolute; top: 12px; left: 12px; font-family: var(--mono); font-size: 11px;
+  color: #BDBDB6; letter-spacing: 0.04em; }
+.enc-preview .sub { position: absolute; left: 6%; right: 6%; text-align: center; font-weight: 700;
+  line-height: 1.25; }
+.enc-preview.vertical { aspect-ratio: 9 / 16; max-width: 220px; margin: 0 auto 1rem; }
+
+/* ---- Botones ------------------------------------------------------------- */
+.stButton > button, .stDownloadButton > button { font-weight: 500; min-height: 44px; }
+.stButton > button[kind="primary"] { font-weight: 600; }
+.stButton > button[kind="primary"]:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.stButton > button[kind="primary"]:active { background: var(--accent-press); }
+
+/* Control segmentado */
+[data-testid="stButtonGroup"] button { font-size: 13px; }
+
+/* ---- Barra de proceso (6 pasos) ----------------------------------------- */
+.enc-pipeline { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); border: 1px solid var(--line);
+  border-radius: 12px; overflow: hidden; background: var(--surface); margin-top: 0.5rem; }
+.enc-pipeline .step { padding: 14px 16px; border-right: 1px solid var(--line-soft); display: flex;
+  flex-direction: column; gap: 4px; }
+.enc-pipeline .step:last-child { border-right: none; }
+.enc-pipeline .n { font-family: var(--mono); font-size: 11px; color: var(--ink-3); }
+.enc-pipeline .name { font-size: 13px; font-weight: 500; color: var(--ink-2); }
+.enc-pipeline .step.done .n { color: var(--ok); }
+.enc-pipeline .step.done .name, .enc-pipeline .step.active .name { color: var(--ink); font-weight: 600; }
+.enc-pipeline .step.active { background: var(--accent-tint); }
+.enc-pipeline .step.active .n { color: var(--accent); }
+.enc-pipeline .step.failed { background: #FBEDEB; }
+.enc-pipeline .step.failed .n { color: var(--error); }
+
+/* ---- Shorts -------------------------------------------------------------- */
+.enc-clip-title { font-weight: 600; font-size: 14px; margin-top: 0.4rem; line-height: 1.3; }
+.enc-clip-meta { font-family: var(--mono); color: var(--ink-3); font-size: 12px; }
+
+/* Registro */
+[data-testid="stCode"] pre { font-size: 12px !important; }
+
+@media (max-width: 760px) {
+  .enc-pipeline { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .enc-pipeline .step:nth-child(3) { border-right: none; }
+}

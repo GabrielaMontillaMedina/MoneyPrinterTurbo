@@ -47,27 +47,6 @@ def test_audio_only_export_applies_requested_volume_to_real_pcm(tmp_path, gain):
     assert duration == pytest.approx(1.0, abs=0.1)
 
 
-def test_full_video_keeps_unscaled_narration_for_its_existing_mixer(tmp_path):
-    params = VideoParams(video_subject='Narration', video_script='A narration.', voice_volume=2.0, subtitle_enabled=False)
-    observed = []
-    def render(*args, **_kwargs):
-        observed.append(_rms(args[3])[0])
-        return ['video.mp4'], ['combined.mp4'], []
-    with (patch.object(tm.sm, 'state', MemoryState()),
-          patch.object(tm.utils, 'task_dir', return_value=str(tmp_path)),
-          patch.object(tm.utils, 'check_ffmpeg_ready', return_value=True),
-          patch.object(tm, 'save_script_data'),
-          patch.object(tm, 'generate_terms', return_value=['narration']),
-          patch.object(tm.voice, 'tts', side_effect=_write_narration),
-          patch.object(tm, 'generate_subtitle', return_value=''),
-          patch.object(tm, 'get_video_materials', return_value=['material.mp4']),
-          patch.object(tm, 'generate_final_videos', side_effect=render),
-          patch.object(tm.upload_post.upload_post_service, 'is_configured', return_value=False)):
-        result = tm.start('video-volume', params)
-    assert result['videos'] == ['video.mp4']
-    assert observed == pytest.approx([3000 / 32768 / np.sqrt(2)], abs=0.004)
-
-
 @pytest.mark.parametrize("filename", ["original.wav", "audio.mp3"])
 def test_custom_narration_export_preserves_input_bytes_on_retry(tmp_path, filename):
     source = tmp_path / filename

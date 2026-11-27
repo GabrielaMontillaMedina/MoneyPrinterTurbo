@@ -29,8 +29,8 @@ _TOKEN = re.compile(
     r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
 )
 _URL = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
-# Some providers put the account email inside ids (useapi.net job and media
-# ids, for example), in URL paths and in request bodies; traces must not reveal it.
+# Some providers put the account email inside ids, URL paths and request
+# bodies; traces must not reveal it.
 _EMAIL = re.compile(
     r"[A-Za-z0-9._%+*-]+(?:@|%40)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}",
     re.IGNORECASE,

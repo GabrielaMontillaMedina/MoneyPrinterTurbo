@@ -1,46 +1,25 @@
 import json
 import math
 import os
-import socket
 import tempfile
-import threading
 import time
-from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
-from functools import partial
 from os import path
-from uuid import uuid4
 
 from loguru import logger
 
 from app.config import config
 from app.models import const
 from app.models.schema import VideoConcatMode, VideoParams
-from app.services import bgm as bgm_service
 from app.services import (
-    aigei,
-    codex_image,
-    codex_oauth,
-    elevenlabs_music,
     generation_progress,
-    infistar_video,
-    jalapeno_video,
     llm,
-    loomloom,
     material,
-    metaso_minimax,
-    muapi,
-    ofox,
     render_backend,
-    sonilo,
     subtitle,
     task_artifacts,
-    twelvelabs,
-    useapi,
     video,
-    volcengine_seedance,
     voice,
 )
-from app.services import upload_post
 from app.services import state as sm
 from app.utils import file_security, utils
 from app.utils.subtitle_writer import staged_subtitle_file
@@ -50,80 +29,11 @@ from app.utils.subtitle_writer import staged_subtitle_file
 _render_backend = render_backend.LocalMoviePyBackend()
 
 
-# 发布请求最长可等待数分钟，不能继续占用视频生成任务的并发名额。
-# 固定大小的线程池将发布吞吐限制在可控范围内，同时让视频产物生成后
-# 立即进入完成状态。
-_cross_post_executor = ThreadPoolExecutor(
-    max_workers=2,
-    thread_name_prefix="mpt-cross-post",
-)
-_cross_post_max_pending_tasks = max(
-    1,
-    int(config.app.get("upload_post_max_pending_tasks", 10)),
-)
-_cross_post_slots = threading.BoundedSemaphore(_cross_post_max_pending_tasks)
-_cross_post_registry_lock = threading.RLock()
-_cross_post_futures: dict[str, Future] = {}
-_cross_post_process_owner = f"{socket.gethostname()}:{os.getpid()}:{uuid4().hex}"
-_ACTIVE_CROSS_POST_STATES = {
-    const.CROSS_POST_STATE_PENDING,
-    const.CROSS_POST_STATE_PROCESSING,
-}
-_CROSS_POST_STATE_WRITE_ATTEMPTS = 3
-_CROSS_POST_STATE_RETRY_DELAY_SECONDS = 0.1
 _TASK_FAILURE_STATE_WRITE_ATTEMPTS = 3
 _TASK_FAILURE_STATE_RETRY_DELAY_SECONDS = 0.1
-_LOOMLOOM_STATE_WRITE_ATTEMPTS = 3
-_LOOMLOOM_STATE_RETRY_DELAY_SECONDS = 0.1
-_INTERRUPTED_CROSS_POST_ERROR = (
-    "cross-posting was interrupted before the process completed"
-)
-# Map upload-post platform ids to the social platform names llm.py accepts.
-_CROSS_POST_SOCIAL_PLATFORMS = {
-    "tiktok": "tiktok",
-    "instagram": "instagram_reels",
-    "facebook": "facebook_reels",
-}
-# 视频配乐服务只需实现 ``is_enabled`` 和 ``generate_bgm``。供应商差异集中在
-# 文件扩展名、领域异常和 WebUI 警告代码；任务编排、0 音量短路及失败降级
-# 全部复用同一路径，避免后续新增供应商时维护多份相似流程。
-_VIDEO_MUSIC_PROVIDERS = {
-    "sonilo": {
-        "service": sonilo,
-        "error_type": sonilo.SoniloError,
-        "suffix": ".m4a",
-        "warning_code": "sonilo_bgm_failed",
-        "display_name": "Sonilo",
-    },
-    "elevenlabs": {
-        "service": elevenlabs_music,
-        "error_type": elevenlabs_music.ElevenLabsMusicError,
-        "suffix": ".mp3",
-        "warning_code": "elevenlabs_bgm_failed",
-        "display_name": "ElevenLabs",
-    },
-}
 
 
-_SUPPORTED_VIDEO_SOURCES = frozenset({
-    "pexels", "pixabay", "coverr", "aigei", "local", "wavespeed",
-    "volcengine_seedance", "ofox", "metaso_minimax", "muapi", "useapi",
-    "loomloom", "openai_image", "codex_image", "useapi_image", "infistar",
-    "jalapeno",
-})
-
-
-def _get_video_music_prompt(params: VideoParams) -> str:
-    """
-    读取当前视频配乐供应商实际使用的提示词。
-
-    新任务统一使用供应商无关字段；旧 Sonilo CLI 参数和历史任务仍可能只有
-    ``sonilo_bgm_prompt``，因此仅在 Sonilo 通用字段为空时读取旧字段。
-    """
-    prompt = str(params.video_music_prompt or "").strip()
-    if params.bgm_type == "sonilo" and not prompt:
-        prompt = str(params.sonilo_bgm_prompt or "").strip()
-    return prompt
+_SUPPORTED_VIDEO_SOURCES = frozenset({"pexels", "pixabay", "coverr", "local"})
 
 
 def is_task_busy(task: dict | None) -> bool:
@@ -146,127 +56,7 @@ def is_task_busy(task: dict | None) -> bool:
     # 视频生成和跨平台发布都可能继续读取任务目录。统一视为忙碌状态，
     # 可以避免 API 与 WebUI 分别维护规则后出现一个允许删除、另一个禁止
     # 删除的不一致行为。
-    return (
-        state == const.TASK_STATE_PROCESSING
-        or task.get("cross_post_state") in _ACTIVE_CROSS_POST_STATES
-    )
-
-
-def _register_cross_post_future(task_id: str, future: Future) -> None:
-    """登记当前进程持有的发布 Future，供启动恢复和测试判断真实运行状态。"""
-    with _cross_post_registry_lock:
-        _cross_post_futures[task_id] = future
-
-
-def _unregister_cross_post_future(task_id: str, future: Future | None = None) -> None:
-    """仅移除匹配的 Future，避免旧回调误删同任务后续注册的新工作。"""
-    with _cross_post_registry_lock:
-        current = _cross_post_futures.get(task_id)
-        if current is None or (future is not None and current is not future):
-            return
-        _cross_post_futures.pop(task_id, None)
-
-
-def _is_cross_post_active_in_process(task_id: str) -> bool:
-    """判断当前进程是否仍持有未结束的发布任务。"""
-    with _cross_post_registry_lock:
-        future = _cross_post_futures.get(task_id)
-        return future is not None and not future.done()
-
-
-def _is_windows_process_alive(process_id: int) -> bool:
-    """通过只读 Win32 API 判断进程状态，避免用 os.kill 误终止进程。"""
-    import ctypes
-
-    process_query_limited_information = 0x1000
-    still_active = 259
-    error_access_denied = 5
-    error_invalid_parameter = 87
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    # ctypes 默认把未声明的返回值当作 32 位 int。Windows 64 位进程句柄可能
-    # 因此被截断，必须显式声明 Win32 函数签名后再调用。
-    kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
-    kernel32.OpenProcess.restype = ctypes.c_void_p
-    kernel32.GetExitCodeProcess.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_ulong),
-    ]
-    kernel32.GetExitCodeProcess.restype = ctypes.c_int
-    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-    kernel32.CloseHandle.restype = ctypes.c_int
-    handle = kernel32.OpenProcess(
-        process_query_limited_information,
-        False,
-        process_id,
-    )
-    if not handle:
-        error_code = ctypes.get_last_error()
-        if error_code == error_invalid_parameter:
-            return False
-        if error_code == error_access_denied:
-            # 进程存在但当前用户无查询权限时，必须保守地视为存活，避免错误
-            # 回收其它账户正在执行的发布任务。
-            return True
-        logger.warning(
-            "failed to open cross-post owner process on Windows, "
-            f"process_id: {process_id}, error_code: {error_code}"
-        )
-        return True
-
-    try:
-        exit_code = ctypes.c_ulong()
-        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-            error_code = ctypes.get_last_error()
-            logger.warning(
-                "failed to read cross-post owner process state on Windows, "
-                f"process_id: {process_id}, error_code: {error_code}"
-            )
-            return True
-        return exit_code.value == still_active
-    finally:
-        kernel32.CloseHandle(handle)
-
-
-def _is_cross_post_owner_alive(owner: str | None) -> bool:
-    """判断持久化发布任务的本机进程是否仍存在。"""
-    if not owner:
-        return False
-
-    try:
-        hostname, process_id_text, _ = owner.split(":", 2)
-        process_id = int(process_id_text)
-    except (TypeError, ValueError):
-        logger.warning(f"invalid cross-post owner metadata: {owner}")
-        return False
-
-    # 无法可靠探测其它主机上的进程。共享 Redis 的多主机部署中必须保守地
-    # 视为仍在运行，避免当前节点误删另一节点正在读取的视频文件。
-    if hostname != socket.gethostname():
-        return True
-
-    # 当前进程内是否仍有真实发布工作，已经由 Future 注册表准确判断。运行到
-    # 这里说明注册表中没有对应 Future，即使 owner 与当前进程完全一致，也应
-    # 视为已中断；这可以覆盖终态写入持续失败、Future 已结束的场景。
-    if process_id == os.getpid():
-        return False
-
-    # Windows 的 os.kill(pid, 0) 与 POSIX 语义不同，可能直接终止目标进程。
-    # 使用只申请查询权限的 Win32 API，不向目标进程发送任何信号。
-    if os.name == "nt":
-        return _is_windows_process_alive(process_id)
-
-    try:
-        os.kill(process_id, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError as exc:
-        logger.warning(
-            f"failed to inspect cross-post owner process, owner: {owner}, error: {exc}"
-        )
-        return True
-    return True
+    return state == const.TASK_STATE_PROCESSING
 
 
 def _mark_task_failed(
@@ -422,14 +212,6 @@ def generate_terms(task_id, params, video_script):
         )
         return None
 
-    # 可选的 TwelveLabs Marengo 语义重排：未启用时返回原顺序，无任何副作用。
-    # 顺序匹配模式下关键词顺序本身就是脚本叙事顺序，必须保持原样，故跳过。
-    if not params.match_materials_to_script:
-        video_terms = twelvelabs.rerank_terms_by_subject(
-            video_subject=params.video_subject,
-            search_terms=video_terms,
-        )
-
     return video_terms
 
 
@@ -567,9 +349,6 @@ def generate_audio(
     voice_preview=None,
     *,
     allow_server_file_input: bool = False,
-    voxcpm_reference_audio: bytes | None = None,
-    voxcpm_prompt_audio: bytes | None = None,
-    voxcpm_prompt_text: str = "",
 ):
     """
     Generate audio for the video script.
@@ -617,11 +396,6 @@ def generate_audio(
             "voice_rate": params.voice_rate,
             "voice_file": audio_file,
         }
-        if voxcpm_reference_audio is not None:
-            tts_kwargs["voxcpm_reference_audio"] = voxcpm_reference_audio
-        if voxcpm_prompt_audio is not None:
-            tts_kwargs["voxcpm_prompt_audio"] = voxcpm_prompt_audio
-            tts_kwargs["voxcpm_prompt_text"] = voxcpm_prompt_text
         sub_maker = voice.tts(**tts_kwargs)
         if sub_maker is None:
             _mark_task_failed(
@@ -737,9 +511,6 @@ def get_video_materials(
     params,
     video_terms,
     audio_duration,
-    loomloom_video_request: loomloom.LoomLoomConfirmedVideoRequest | None = None,
-    jalapeno_video_endpoint: volcengine_seedance.SeedanceEndpoint | None = None,
-    codex_image_context: codex_image.CodexImageContext | None = None,
 ):
     if params.video_source == "local":
         logger.info("\n\n## preprocess local materials")
@@ -756,207 +527,27 @@ def get_video_materials(
             )
             return None
         return [material_info.url for material_info in materials]
-    elif params.video_source == "loomloom":
-        if not isinstance(
-            loomloom_video_request, loomloom.LoomLoomConfirmedVideoRequest
-        ):
-            _mark_task_failed(
-                task_id,
-                "materials",
-                "LoomLoom video generation requires a confirmed quote",
-            )
-            return None
-
-        request = loomloom_video_request
-        logger.info(
-            "\n\n## generating "
-            f"{len(request.batch.input_rows)} video materials with LoomLoom"
-        )
-        run_id = ""
-        try:
-            request.validate()
-            backend = loomloom.LoomLoomVideoBackend(request.settings)
-            generation_progress.submitting("loomloom")
-            execution = backend.execute(
-                request.batch,
-                client_request_id=request.client_request_id,
-                listing_version_id=request.listing_version_id,
-                confirm=True,
-            )
-            run_id = execution.run_id
-            # execute 返回即表示付费任务已经由远端接受。必须先把 run ID 写入
-            # 进程日志，即使 Redis 等状态后端随后不可用，运维人员仍能凭日志
-            # 在胜算云侧定位任务，不能让唯一标识只存在于局部变量中。
-            logger.info(
-                "LoomLoom paid video run created: "
-                f"task_id={task_id}, run_id={run_id}, "
-                f"listing_version_id={request.listing_version_id}"
-            )
-            # 付费任务一旦创建就立即记录远端 ID。即使后续轮询超时，日志和任务
-            # 状态仍能帮助用户或平台支持人员定位并找回已经生成的产物。状态后端
-            # 故障只能降低可观测性，不能中断已经开始计费的远端任务和产物下载。
-            _record_loomloom_run_reference(
-                task_id=task_id,
-                run_id=run_id,
-                listing_version_id=request.listing_version_id,
-            )
-            backend.wait_for_run(run_id)
-            return list(
-                backend.download_video_results(
-                    run_id,
-                    utils.task_dir(task_id),
-                )
-            )
-        except (loomloom.LoomLoomError, ValueError) as exc:
-            _mark_task_failed(
-                task_id,
-                "materials",
-                str(exc),
-                details={
-                    "loomloom_run_id": run_id,
-                    "loomloom_listing_version_id": request.listing_version_id,
-                },
-            )
-            return None
     else:
         logger.info(f"\n\n## downloading videos from {params.video_source}")
-        generation_options = (
-            {"jalapeno_video_endpoint": jalapeno_video_endpoint}
-            if params.video_source == "jalapeno" and jalapeno_video_endpoint is not None
-            else {}
-        )
-        if params.video_source == "codex_image":
-            generation_options["codex_image_context"] = codex_image_context
         # 顺序匹配模式只在用户显式开启时生效。这里强制素材下载按关键词顺序
         # 轮询，避免某个早期关键词下载太多素材，把后续脚本主题挤出最终时间线。
-        try:
-            downloaded_videos = material.download_videos(
+        downloaded_videos = material.download_videos(
                 task_id=task_id,
-                search_terms=video_terms,
-                source=params.video_source,
-                video_aspect=params.video_aspect,
-                video_concat_mode=(
-                    VideoConcatMode.sequential
-                    if params.match_materials_to_script
-                    else params.video_concat_mode
-                ),
-                audio_duration=audio_duration * params.video_count,
-                max_clip_duration=params.video_clip_duration,
-                clip_speed=params.video_clip_speed,
-                match_script_order=params.match_materials_to_script,
-                image_motion=params.image_motion,
-                # 素材阶段占用 40%~50%：每下完一个文件推进一次，慢速网络下
-                # 进度条不再长时间停在 40%。
-                progress_callback=_stage_progress_reporter(task_id, 40, 50),
-                **generation_options,
-            )
-        except aigei.AigeiError as exc:
-            _mark_task_failed(
-                task_id, "materials", str(exc),
-                details={"error_key": exc.key, "error_params": {"request_id": exc.request_id}},
-            )
-            return None
-        except volcengine_seedance.VolcEngineSeedanceError as exc:
-            # 未确认状态和已生成但下载失败都对应一个可在方舟控制台恢复的远端
-            # 任务。统一从异常携带的 task_id 写入失败状态，避免不同异常分支
-            # 各自维护恢复信息并在后续扩展时再次遗漏。
-            remote_task_id = str(getattr(exc, "task_id", "") or "").strip()
-            details = (
-                {("jalapeno_task_id" if params.video_source == "jalapeno"
-                  else "volcengine_seedance_task_id"): remote_task_id}
-                if remote_task_id
-                else None
-            )
-            _mark_task_failed(
-                task_id,
-                "materials",
-                str(exc),
-                details=details,
-            )
-            return None
-        except (
-            material.WaveSpeedUnconfirmedTaskError,
-            material.WaveSpeedDownloadError,
-        ) as exc:
-            # Once a paid prediction exists, a polling or download failure must
-            # leave its ID in task state. Earlier successful clips cannot turn
-            # this incomplete run into an apparently completed video task.
-            prediction_id = str(getattr(exc, "prediction_id", "") or "").strip()
-            details = {"wavespeed_prediction_id": prediction_id} if prediction_id else None
-            _mark_task_failed(task_id, "materials", str(exc), details=details)
-            return None
-        except material.OpenAIImagePaidResultError as exc:
-            # A paid request with an uncertain response, failed result download,
-            # or failed local render must stop before another image order.
-            details = (
-                {"error_key": exc.key, "error_params": exc.params}
-                if isinstance(exc, material.CodexImageMaterialError)
-                else None
-            )
-            _mark_task_failed(task_id, "materials", str(exc), details=details)
-            return None
-        except ofox.OFoxError as exc:
-            # 与方舟同一恢复语义：未确认状态和已生成但下载失败都对应一个可在
-            # OFox 控制台恢复的远端任务，统一从异常携带的 task_id 写入失败状态。
-            remote_task_id = str(getattr(exc, "task_id", "") or "").strip()
-            details = (
-                {"ofox_task_id": remote_task_id} if remote_task_id else None
-            )
-            _mark_task_failed(
-                task_id,
-                "materials",
-                str(exc),
-                details=details,
-            )
-            return None
-        except metaso_minimax.MetasoMiniMaxError as exc:
-            # 秘塔任务与方舟任务使用不同的恢复入口和字段名，不能合并成一个
-            # 模糊的 remote_task_id。保留明确 Provider 前缀便于 API、WebUI
-            # 和运维日志直接定位对应平台。
-            remote_task_id = str(getattr(exc, "task_id", "") or "").strip()
-            details = (
-                {"metaso_minimax_task_id": remote_task_id} if remote_task_id else None
-            )
-            _mark_task_failed(
-                task_id,
-                "materials",
-                str(exc),
-                details=details,
-            )
-            return None
-        except infistar_video.InfistarVideoError as exc:
-            remote_task_id = str(exc.task_id or "").strip()
-            _mark_task_failed(
-                task_id, "materials", str(exc),
-                details={"infistar_task_id": remote_task_id} if remote_task_id else None,
-            )
-            return None
-        except muapi.MuAPIError as exc:
-            # MuAPI tasks are billable after acceptance.  Preserve the remote
-            # request ID on any ambiguous or post-completion failure so the
-            # user can recover it from the provider dashboard.
-            remote_task_id = str(getattr(exc, "task_id", "") or "").strip()
-            details = {"muapi_task_id": remote_task_id} if remote_task_id else None
-            _mark_task_failed(
-                task_id,
-                "materials",
-                str(exc),
-                details=details,
-            )
-            return None
-        except useapi.UseAPIError as exc:
-            # useapi.net jobs spend credits on the user's own account once they
-            # start. Keep the job ID on an unconfirmed or post-completion
-            # failure so the user can look it up with GET /jobs on useapi.net.
-            remote_task_id = str(getattr(exc, "task_id", "") or "").strip()
-            details = {"useapi_job_id": remote_task_id} if remote_task_id else None
-            _mark_task_failed(
-                task_id,
-                "materials",
-                str(exc),
-                details=details,
-            )
-            return None
+            search_terms=video_terms,
+            source=params.video_source,
+            video_aspect=params.video_aspect,
+            video_concat_mode=(
+                VideoConcatMode.sequential
+                if params.match_materials_to_script
+                else params.video_concat_mode
+            ),
+            audio_duration=audio_duration * params.video_count,
+            max_clip_duration=params.video_clip_duration,
+            clip_speed=params.video_clip_speed,
+            match_script_order=params.match_materials_to_script,
+            # 素材阶段占用 40%~50%：每下完一个文件推进一次。
+            progress_callback=_stage_progress_reporter(task_id, 40, 50),
+        )
         if not downloaded_videos:
             _mark_task_failed(
                 task_id,
@@ -965,49 +556,6 @@ def get_video_materials(
             )
             return None
         return downloaded_videos
-
-
-def _record_loomloom_run_reference(
-    *, task_id: str, run_id: str, listing_version_id: str
-) -> bool | None:
-    """
-    尽最大努力保存已创建的付费 LoomLoom Run，不让状态故障中断远端任务。
-
-    返回 True 表示保存成功，False 表示任务记录已经不存在，None 表示状态后端
-    在有限重试后仍不可用。调用方无论得到哪种结果都应继续轮询和下载，因为
-    execute 已经产生外部付费副作用，停止本地流程只会让产物更难找回。
-    """
-    fields = {
-        "loomloom_run_id": run_id,
-        "loomloom_listing_version_id": listing_version_id,
-    }
-    for attempt in range(1, _LOOMLOOM_STATE_WRITE_ATTEMPTS + 1):
-        try:
-            updated = sm.state.patch_task(task_id, **fields)
-        except Exception as exc:
-            if attempt >= _LOOMLOOM_STATE_WRITE_ATTEMPTS:
-                logger.exception(
-                    "failed to persist LoomLoom paid run after retries: "
-                    f"task_id={task_id}, run_id={run_id}, attempts={attempt}, "
-                    f"error={exc}"
-                )
-                return None
-            logger.warning(
-                "retry LoomLoom paid run state update: "
-                f"task_id={task_id}, run_id={run_id}, attempt={attempt}, "
-                f"error={exc}"
-            )
-            time.sleep(_LOOMLOOM_STATE_RETRY_DELAY_SECONDS)
-            continue
-
-        if updated is False:
-            logger.warning(
-                "could not persist LoomLoom paid run because task is missing: "
-                f"task_id={task_id}, run_id={run_id}"
-            )
-        return updated
-
-    return None
 
 
 def _get_material_source_groups(task_id: str, video_paths: list[str]) -> dict[str, str]:
@@ -1049,7 +597,7 @@ def generate_final_videos(
             warnings=warnings,
         )
     allocate_batch_materials = params.video_count > 1 and params.video_source in {
-        "pexels", "pixabay", "coverr", "aigei", "local"
+        "pexels", "pixabay", "coverr", "local"
     }
     source_usage = {}
     material_selections = []
@@ -1058,11 +606,6 @@ def generate_final_videos(
         if (allocate_batch_materials and params.match_materials_to_script
             and params.video_source != "local")
         else {}
-    )
-    video_music_provider = _VIDEO_MUSIC_PROVIDERS.get(params.bgm_type)
-    video_music_requested = (
-        video_music_provider is not None
-        and bgm_service.should_use_bgm(params.bgm_type, params.bgm_volume)
     )
     # Matching preserves keyword order; batch allocation varies each keyword's candidates.
     if params.match_materials_to_script:
@@ -1137,58 +680,14 @@ def generate_final_videos(
 
         final_video_path = path.join(utils.task_dir(task_id), f"final-{index}.mp4")
 
-        # 视频配乐模式先明确禁用默认 BGM 解析，避免旧任务残留的 bgm_file 被
-        # 误用。只有音量大于 0 才生成代理并调用付费 API；0 音量统一跳过。
-        bgm_file_override = "" if video_music_provider else None
-        if video_music_requested:
-            service = video_music_provider["service"]
-            display_name = video_music_provider["display_name"]
-            warning_code = video_music_provider["warning_code"]
-            generated_bgm_path = path.join(
-                utils.task_dir(task_id),
-                (f"{params.bgm_type}-bgm-{index}{video_music_provider['suffix']}"),
-            )
-            try:
-                service.generate_bgm(
-                    video_path=combined_video_path,
-                    output_path=generated_bgm_path,
-                    video_duration=audio_duration,
-                    prompt=_get_video_music_prompt(params),
-                )
-                bgm_file_override = generated_bgm_path
-            except video_music_provider["error_type"] as exc:
-                # 视频、旁白和字幕都已生成时，第三方配乐临时失败不应浪费整条
-                # 任务。当前视频明确禁用 BGM，并把降级结果返回 WebUI 提醒用户。
-                logger.warning(
-                    f"{display_name} BGM generation failed: task_id={task_id}, "
-                    f"video_index={index}, error={exc}"
-                )
-                bgm_file_override = ""
-                warnings.append({"code": warning_code, "video_index": index})
-
         logger.info(f"\n\n## generating video: {index} => {final_video_path}")
-        bgm_mix_succeeded = _render_backend.generate_video(
+        _render_backend.generate_video(
             video_path=combined_video_path,
             audio_path=audio_file,
             subtitle_path=subtitle_path,
             output_file=final_video_path,
             params=params,
-            bgm_file_override=bgm_file_override,
         )
-        if (
-            video_music_provider is not None
-            and bgm_file_override
-            and not bgm_mix_succeeded
-        ):
-            # 第三方已成功返回并通过 FFmpeg 校验，但 MoviePy 最终混音仍可能
-            # 因运行环境失败。视频服务会保留无 BGM 成片；API 生成失败时
-            # override 为空，因此不会重复追加警告。
-            warnings.append(
-                {
-                    "code": video_music_provider["warning_code"],
-                    "video_index": index,
-                }
-            )
 
         final_video_paths.append(final_video_path)
         combined_video_paths.append(combined_video_path)
@@ -1201,389 +700,12 @@ def generate_final_videos(
     return final_video_paths, combined_video_paths, warnings
 
 
-def _patch_cross_post_state(task_id: str, **kwargs) -> bool | None:
-    """安全更新发布字段；短暂状态后端故障时有限重试。"""
-    for attempt in range(1, _CROSS_POST_STATE_WRITE_ATTEMPTS + 1):
-        try:
-            return sm.state.patch_task(task_id, **kwargs)
-        except Exception as exc:
-            # Redis 短暂断连不应让任务永久停留在 pending/processing。发布状态
-            # 写入频率很低，这里使用固定次数和短等待即可覆盖瞬时故障，同时
-            # 避免后台线程无限阻塞。最后一次失败保留完整堆栈便于定位。
-            if attempt >= _CROSS_POST_STATE_WRITE_ATTEMPTS:
-                logger.exception(
-                    f"failed to update cross-post state after retries, "
-                    f"task_id: {task_id}, fields: {', '.join(kwargs)}, "
-                    f"attempts: {attempt}, error: {exc}"
-                )
-                return None
-
-            logger.warning(
-                f"retry cross-post state update, task_id: {task_id}, "
-                f"fields: {', '.join(kwargs)}, attempt: {attempt}, error: {exc}"
-            )
-            time.sleep(_CROSS_POST_STATE_RETRY_DELAY_SECONDS)
-
-    return None
-
-
-def _record_cross_post_failure(
-    task_id: str,
-    error: Exception,
-    results: list[dict] | None = None,
-) -> None:
-    """尽最大努力保存发布失败；状态后端不可用时由日志保留诊断信息。"""
-    updated = _patch_cross_post_state(
-        task_id,
-        cross_post_state=const.CROSS_POST_STATE_FAILED,
-        cross_post_results=results or None,
-        cross_post_error=str(error),
-        cross_post_owner=None,
-    )
-    if updated is False:
-        logger.warning(f"discard cross-post failure for missing task: {task_id}")
-
-
-def _ensure_cross_post_terminal_state(task_id: str) -> None:
-    """Future 结束后把仍处于活动态的任务收敛为失败。"""
-    try:
-        task = sm.state.get_task(task_id)
-    except Exception as exc:
-        # 此处已经是 Future 的最终回调，没有后续同步调用方可以处理异常。
-        # 状态后端恢复后，下一次进程启动仍会通过恢复逻辑处理遗留状态。
-        logger.exception(
-            f"failed to verify final cross-post state, task_id: {task_id}, error: {exc}"
-        )
-        return
-
-    if not task or task.get("cross_post_state") not in _ACTIVE_CROSS_POST_STATES:
-        return
-
-    logger.warning(
-        f"cross-post worker ended without terminal state, task_id: {task_id}, "
-        f"state: {task.get('cross_post_state')}"
-    )
-    _record_cross_post_failure(
-        task_id,
-        RuntimeError("cross-post worker ended without persisting a terminal state"),
-        task.get("cross_post_results"),
-    )
-
-
-def recover_interrupted_cross_posts(page_size: int = 100) -> int | None:
-    """
-    将进程重启后无法恢复的发布任务标记为失败。
-
-    跨平台发布使用当前进程内的线程池，不是持久化任务队列。进程启动时，
-    Redis 中残留的 pending/processing 不会自动继续执行；如果继续把它们视为
-    运行中，用户将永久无法删除任务。这里仅收集一次任务 ID，再读取当前状态；
-    不能跨多次 Redis SCAN 按页码推进，否则扫描顺序变化会漏掉遗留任务。
-    只处理当前进程没有对应 Future 的活动记录，并保留已经生成的视频结果。
-    """
-    recovered = 0
-    try:
-        task_ids = sm.state.list_task_ids(scan_count=page_size)
-        for task_id in task_ids:
-            # 扫描之后任务可能已被删除或转为终态；以最新状态决定是否恢复，
-            # 不能使用扫描时的旧快照覆盖已经完成的发布结果。
-            task = sm.state.get_task(task_id)
-            if (
-                not task
-                or task.get("cross_post_state") not in _ACTIVE_CROSS_POST_STATES
-                or _is_cross_post_active_in_process(task_id)
-                or _is_cross_post_owner_alive(task.get("cross_post_owner"))
-            ):
-                continue
-
-            updated = _patch_cross_post_state(
-                task_id,
-                cross_post_state=const.CROSS_POST_STATE_FAILED,
-                cross_post_error=_INTERRUPTED_CROSS_POST_ERROR,
-                cross_post_owner=None,
-            )
-            if updated is True:
-                recovered += 1
-    except Exception as exc:
-        logger.exception(f"failed to recover interrupted cross-post tasks: {exc}")
-        return None
-
-    if recovered:
-        logger.warning(f"recovered interrupted cross-post tasks: {recovered}")
-    return recovered
-
-
-def _run_cross_post(
-    task_id: str,
-    video_paths: tuple[str, ...],
-    video_subject: str,
-    video_script: str,
-    video_language: str,
-    platforms: tuple[str, ...],
-    youtube_privacy_status: str,
-    youtube_made_for_kids: bool = False,
-    upload_account: dict | None = None,
-) -> None:
-    """后台执行跨平台发布，并只补充发布相关的任务字段。"""
-    results = []
-    try:
-        state_updated = _patch_cross_post_state(
-            task_id,
-            cross_post_state=const.CROSS_POST_STATE_PROCESSING,
-            cross_post_error=None,
-            cross_post_owner=_cross_post_process_owner,
-        )
-        if state_updated is not True:
-            # False 表示任务已删除，None 表示状态后端暂时不可用。两种情况都
-            # 不应继续调用第三方接口，否则用户无法查询或控制这次发布。
-            if state_updated is False:
-                logger.warning(f"skip cross-post for missing task: {task_id}")
-            else:
-                _record_cross_post_failure(
-                    task_id,
-                    RuntimeError("failed to persist cross-post processing state"),
-                )
-            return
-
-        logger.info(
-            f"cross-post started, task_id: {task_id}, platforms: {', '.join(platforms)}"
-        )
-        youtube_extra = None
-        post_title = video_subject or "Check out this video! #shorts #viral"
-        if platforms:
-            has_youtube = any(platform.startswith("youtube") for platform in platforms)
-            social_platform = "youtube_shorts"
-            if not has_youtube:
-                first = (platforms[0] or "").strip().lower()
-                # llm.py resolves unknown ids to its default platform.
-                social_platform = _CROSS_POST_SOCIAL_PLATFORMS.get(first, first)
-            metadata = llm.generate_social_metadata(
-                video_subject=video_subject,
-                video_script=video_script,
-                language=video_language or "",
-                platform=social_platform,
-            )
-            if has_youtube:
-                youtube_extra = {
-                    "youtube_title": metadata.get("title", video_subject),
-                    "youtube_description": metadata.get("caption", ""),
-                    "tags": metadata.get("hashtags", []),
-                    "privacyStatus": youtube_privacy_status,
-                    "selfDeclaredMadeForKids": youtube_made_for_kids,
-                    "containsSyntheticMedia": True,
-                }
-            post_title = (
-                metadata.get("caption")
-                or metadata.get("title")
-                or video_subject
-                or "Check out this video! #shorts #viral"
-            )
-
-        for video_path in video_paths:
-            pending_result_index = None
-
-            def record_background_request(request_id: str) -> None:
-                nonlocal pending_result_index
-                # Persist the remote handle before polling. If this process
-                # exits mid-upload, recovery can expose the ID to the user.
-                pending_result_index = len(results)
-                results.append(
-                    {
-                        "video_index": pending_result_index + 1,
-                        "request_id": request_id,
-                        "status": "processing",
-                    }
-                )
-                if _patch_cross_post_state(
-                    task_id, cross_post_results=list(results)
-                ) is not True:
-                    logger.warning(
-                        "could not persist background upload request ID: "
-                        f"task_id={task_id}, request_id={request_id}"
-                    )
-
-            upload_kwargs = {}
-            if upload_account is not None:
-                upload_kwargs["account"] = upload_account
-            result = upload_post.cross_post_video(
-                video_path=video_path,
-                title=post_title,
-                platforms=list(platforms),
-                youtube_extra=youtube_extra,
-                on_background_start=record_background_request,
-                **upload_kwargs,
-            )
-            if not isinstance(result, dict):
-                result = {
-                    "success": False,
-                    "error": "Upload-Post returned an invalid response",
-                }
-            if pending_result_index is None:
-                results.append(result)
-            else:
-                results[pending_result_index] = result
-
-        failures = [result for result in results if not result.get("success")]
-        if failures:
-            error_messages = [
-                str(
-                    result.get("error")
-                    or result.get("message")
-                    or "unknown upload error"
-                )
-                for result in failures
-            ]
-            cross_post_state = const.CROSS_POST_STATE_FAILED
-            cross_post_error = "; ".join(error_messages)
-            logger.warning(
-                f"cross-post completed with failures, task_id: {task_id}, "
-                f"failed: {len(failures)}, total: {len(results)}"
-            )
-        else:
-            cross_post_state = const.CROSS_POST_STATE_COMPLETE
-            cross_post_error = None
-            logger.success(
-                f"cross-post completed, task_id: {task_id}, videos: {len(results)}"
-            )
-
-        state_updated = _patch_cross_post_state(
-            task_id,
-            cross_post_state=cross_post_state,
-            cross_post_results=results,
-            cross_post_error=cross_post_error,
-            cross_post_owner=None,
-        )
-        if state_updated is False:
-            logger.warning(f"discard cross-post result for missing task: {task_id}")
-        elif state_updated is None:
-            # 上传已经结束但结果没有持久化时，不能继续保留 processing。
-            # 失败状态写入会再次经过有限重试，至少让调用方得到明确终态。
-            _record_cross_post_failure(
-                task_id,
-                RuntimeError("failed to persist final cross-post result"),
-                results,
-            )
-    except Exception as exc:
-        # 发布失败只影响发布状态，不能反向覆盖已经完成的视频任务。
-        # 异常原文写入任务状态，API 调用方无需访问服务端日志也能定位问题。
-        logger.exception(f"cross-post failed, task_id: {task_id}, error: {exc}")
-        _record_cross_post_failure(task_id, exc, results)
-
-
-def _run_cross_post_with_slot(*args) -> None:
-    """执行发布任务，并确保成功、失败或异常时都会归还队列容量。"""
-    try:
-        _run_cross_post(*args)
-    except Exception as exc:
-        # _run_cross_post 已处理预期异常；这里是最后一道保护，避免未来新增
-        # 逻辑抛出的异常只保存在无人读取的 Future 中。
-        task_id = str(args[0]) if args else "unknown"
-        logger.exception(f"cross-post worker crashed, task_id: {task_id}, error: {exc}")
-        if args:
-            _record_cross_post_failure(task_id, exc)
-    finally:
-        _cross_post_slots.release()
-
-
-def _finalize_cross_post_future(task_id: str, future: Future) -> None:
-    """清理 Future 注册，并确保取消、异常和状态写入失败都能收敛。"""
-    _unregister_cross_post_future(task_id, future)
-
-    try:
-        error = future.exception()
-    except CancelledError:
-        logger.warning(f"cross-post future was cancelled, task_id: {task_id}")
-        # Future 在开始执行前被取消时，worker 的 finally 不会运行，因此需要
-        # 在回调中归还队列容量，并把持久化状态改为失败。
-        _cross_post_slots.release()
-        _record_cross_post_failure(
-            task_id,
-            RuntimeError("cross-post job was cancelled before execution"),
-        )
-        return
-    except Exception as exc:
-        logger.exception(
-            f"failed to inspect cross-post future, task_id: {task_id}, error: {exc}"
-        )
-        _ensure_cross_post_terminal_state(task_id)
-        return
-
-    if error is not None:
-        logger.error(
-            f"cross-post future failed, task_id: {task_id}, "
-            f"error: {type(error).__name__}: {error}"
-        )
-
-    _ensure_cross_post_terminal_state(task_id)
-
-
-def _schedule_cross_post(
-    task_id: str,
-    video_paths: list[str],
-    params: VideoParams,
-    video_script: str,
-    platforms: list[str],
-    youtube_privacy_status: str,
-    youtube_made_for_kids: bool = False,
-) -> str | None:
-    """提交后台发布任务；成功返回 None，调度失败返回可查询的错误原因。"""
-    if not _cross_post_slots.acquire(blocking=False):
-        error = "cross-post queue is full; publishing was skipped"
-        logger.warning(
-            f"skip cross-post because queue is full, task_id: {task_id}, "
-            f"capacity: {_cross_post_max_pending_tasks}"
-        )
-        _patch_cross_post_state(
-            task_id,
-            cross_post_state=const.CROSS_POST_STATE_FAILED,
-            cross_post_error=error,
-            cross_post_owner=None,
-        )
-        return error
-
-    try:
-        future = _cross_post_executor.submit(
-            _run_cross_post_with_slot,
-            task_id,
-            tuple(video_paths),
-            params.video_subject or "",
-            video_script,
-            params.video_language or "",
-            tuple(platforms),
-            youtube_privacy_status,
-            youtube_made_for_kids,
-            upload_post.upload_post_service.snapshot_account(),
-        )
-        _register_cross_post_future(task_id, future)
-        future.add_done_callback(partial(_finalize_cross_post_future, task_id))
-    except RuntimeError as exc:
-        _unregister_cross_post_future(task_id)
-        _cross_post_slots.release()
-        logger.exception(
-            f"failed to schedule cross-post, task_id: {task_id}, error: {exc}"
-        )
-        _patch_cross_post_state(
-            task_id,
-            cross_post_state=const.CROSS_POST_STATE_FAILED,
-            cross_post_error=f"failed to schedule cross-post: {exc}",
-            cross_post_owner=None,
-        )
-        return f"failed to schedule cross-post: {exc}"
-
-    return None
-
-
 def _run_pipeline(
     task_id,
     params: VideoParams,
     stop_at: str = "video",
     voice_preview: dict | None = None,
-    loomloom_video_request: loomloom.LoomLoomConfirmedVideoRequest | None = None,
     allow_server_file_input: bool = False,
-    voxcpm_reference_audio: bytes | None = None,
-    voxcpm_prompt_audio: bytes | None = None,
-    voxcpm_prompt_text: str = "",
-    jalapeno_video_endpoint: volcengine_seedance.SeedanceEndpoint | None = None,
-    codex_image_context: codex_image.CodexImageContext | None = None,
 ):
     logger.info(f"start task: {task_id}, stop_at: {stop_at}")
     sm.state.update_task(
@@ -1612,164 +734,6 @@ def _run_pipeline(
         return _mark_task_failed(
             task_id, "preflight", f"unsupported video source: {params.video_source!r}"
         )
-
-    if stop_at in {"materials", "video"} and params.video_source == "aigei" and not aigei.api_key():
-        error = aigei.AigeiError("key_required")
-        return _mark_task_failed(
-            task_id, "preflight", str(error), details={"error_key": error.key}
-        )
-
-    if (
-        stop_at in {"materials", "video"}
-        and params.video_source == "volcengine_seedance"
-        and not volcengine_seedance.is_enabled()
-    ):
-        return _mark_task_failed(
-            task_id,
-            "preflight",
-            "Volcano Engine Seedance requires an Ark API key",
-        )
-
-    if stop_at in {"materials", "video"} and params.video_source == "codex_image":
-        try:
-            if codex_image_context is None:
-                codex_image_context = codex_image.capture_context()
-            codex_image.assert_current(codex_image_context)
-        except codex_oauth.CodexError as exc:
-            return _mark_task_failed(
-                task_id,
-                "preflight",
-                str(exc),
-                details={"error_key": exc.key, "error_params": exc.params},
-            )
-
-    if stop_at in {"materials", "video"} and params.video_source == "jalapeno":
-        try:
-            # WebUI 已确认的配置跟随任务；其它入口在预检时冻结一次，避免
-            # 后续素材提交重新读取被别的请求改写的 Key、模型或规格。
-            if jalapeno_video_endpoint is None:
-                jalapeno_video_endpoint = jalapeno_video.endpoint()
-        except jalapeno_video.JalapenoVideoError as exc:
-            return _mark_task_failed(task_id, "preflight", str(exc))
-
-    if stop_at in {"materials", "video"} and params.video_source == "infistar":
-        try:
-            if not infistar_video.is_enabled():
-                raise infistar_video.InfistarVideoError("Infistar video generation requires an API key")
-            infistar_video.model_id()
-            if params.video_aspect not in {"16:9", "9:16"}:
-                raise infistar_video.InfistarVideoError("Infistar video currently supports 16:9 and 9:16")
-        except infistar_video.InfistarVideoError as exc:
-            return _mark_task_failed(task_id, "preflight", str(exc))
-
-    if (
-        stop_at in {"materials", "video"}
-        and params.video_source == "ofox"
-        and not ofox.is_enabled()
-    ):
-        return _mark_task_failed(
-            task_id,
-            "preflight",
-            "OFox video generation requires an OFox API key",
-        )
-
-    if (
-        stop_at in {"materials", "video"}
-        and params.video_source == "metaso_minimax"
-        and not metaso_minimax.is_enabled()
-    ):
-        return _mark_task_failed(
-            task_id,
-            "preflight",
-            "Metaso MiniMax requires an API key",
-        )
-
-    if (
-        stop_at in {"materials", "video"}
-        and params.video_source == "muapi"
-        and not muapi.is_enabled()
-    ):
-        return _mark_task_failed(
-            task_id,
-            "preflight",
-            "MuAPI video generation requires a MuAPI API key",
-        )
-
-    if stop_at in {"materials", "video"} and params.video_source == "useapi":
-        # Check the token, model and ratio before the script, voice and
-        # subtitles are generated, so a setup error costs nothing.
-        try:
-            if not useapi.is_enabled():
-                raise useapi.UseAPIError(
-                    "useapi.net video generation requires a useapi.net API token"
-                )
-            useapi.check_aspect(useapi.model_id(), params.video_aspect)
-        except useapi.UseAPIError as exc:
-            return _mark_task_failed(task_id, "preflight", str(exc))
-
-    if stop_at in {"materials", "video"} and params.video_source == "useapi_image":
-        try:
-            if not useapi.is_enabled():
-                raise useapi.UseAPIError(
-                    "useapi.net image generation requires a useapi.net API token"
-                )
-            useapi.image_model_id()
-        except useapi.UseAPIError as exc:
-            return _mark_task_failed(task_id, "preflight", str(exc))
-
-    if (
-        stop_at in {"materials", "video"}
-        and params.video_source == "openai_image"
-        and not material.is_openai_image_enabled(
-            config.snapshot_config_with_pending(config.app)
-        )
-    ):
-        return _mark_task_failed(
-            task_id,
-            "preflight",
-            "OpenAI image source requires openai_image_base_url and "
-            "openai_image_model in config.toml (openai_image_api_keys is "
-            "optional for local gateways that need no auth)",
-        )
-
-    # 只有完整成片流程需要视频配乐供应商。尽早阻止缺少 Key 的完整任务，避免
-    # 先消耗 LLM、TTS 和素材服务额度；中间产物接口仍可独立使用。
-    video_music_provider = _VIDEO_MUSIC_PROVIDERS.get(params.bgm_type)
-    video_music_enabled = (
-        stop_at == "video"
-        and video_music_provider is not None
-        and bgm_service.should_use_bgm(params.bgm_type, params.bgm_volume)
-    )
-    if video_music_enabled:
-        service = video_music_provider["service"]
-        display_name = video_music_provider["display_name"]
-        if not service.is_enabled():
-            return _mark_task_failed(
-                task_id,
-                "preflight",
-                f"{display_name} background music requires an API key",
-            )
-
-        # WebUI 会限制输入长度，但 API、CLI 和历史任务可以绕过前端控件。
-        # 在生成脚本、配音和素材之前按供应商上限再次校验，避免完整视频合成后
-        # 才由第三方请求拒绝。服务层仍保留同一校验，作为直接调用时的最后防线。
-        music_prompt = _get_video_music_prompt(params)
-        max_prompt_length = int(getattr(service, "MAX_PROMPT_LENGTH", 0) or 0)
-        if max_prompt_length and len(music_prompt) > max_prompt_length:
-            return _mark_task_failed(
-                task_id,
-                "preflight",
-                (f"{display_name} music prompt exceeds {max_prompt_length} characters"),
-            )
-
-        # 供应商可以选择提供不计费的账号前置检查。检查函数只应抛出确定性
-        # 错误；网络波动或权限范围无法确认时由服务层记录警告并继续实际生成。
-        validate_access = getattr(service, "validate_generation_access", None)
-        if callable(validate_access):
-            try:
-                validate_access()
-            except video_music_provider["error_type"] as exc:
-                return _mark_task_failed(task_id, "preflight", str(exc))
 
     # 只有 script/terms 中间产物不需要 FFmpeg（它们不生成音频或视频）。API、
     # CLI 和 WebUI 都通过这个共享入口执行任务，因此在此统一探测，而不是
@@ -1834,20 +798,12 @@ def _run_pipeline(
 
     generation_progress.stage("audio")
     # 3. Generate audio
-    generate_audio_kwargs = {
-        "voice_preview": voice_preview,
-        "allow_server_file_input": allow_server_file_input,
-    }
-    if voxcpm_reference_audio is not None:
-        generate_audio_kwargs["voxcpm_reference_audio"] = voxcpm_reference_audio
-    if voxcpm_prompt_audio is not None:
-        generate_audio_kwargs["voxcpm_prompt_audio"] = voxcpm_prompt_audio
-        generate_audio_kwargs["voxcpm_prompt_text"] = voxcpm_prompt_text
     audio_file, audio_duration, sub_maker = generate_audio(
         task_id,
         params,
         video_script,
-        **generate_audio_kwargs,
+        voice_preview=voice_preview,
+        allow_server_file_input=allow_server_file_input,
     )
     if not audio_file:
         return _mark_task_failed(
@@ -1917,11 +873,6 @@ def _run_pipeline(
         params,
         video_terms,
         audio_duration,
-        loomloom_video_request=loomloom_video_request,
-        **({"codex_image_context": codex_image_context}
-           if codex_image_context is not None else {}),
-        **({"jalapeno_video_endpoint": jalapeno_video_endpoint}
-           if jalapeno_video_endpoint is not None else {}),
     )
     if not downloaded_videos:
         return _mark_task_failed(
@@ -1982,22 +933,6 @@ def _run_pipeline(
         f"task {task_id} finished, generated {len(final_video_paths)} videos."
     )
 
-    # 7. 先完成视频生成任务，再按需提交跨平台发布。第三方上传可能耗时
-    # 数分钟，不应阻塞视频结果返回，也不能反向影响已经生成的成片。
-    cross_post_enabled = (
-        upload_post.upload_post_service.is_configured()
-        and upload_post.upload_post_service.auto_upload
-    )
-    platforms = (
-        list(upload_post.upload_post_service.platforms) if cross_post_enabled else []
-    )
-    should_cross_post = cross_post_enabled and bool(platforms)
-    if cross_post_enabled and not platforms:
-        logger.warning(
-            f"skip cross-post because no platforms are configured, task_id: {task_id}"
-        )
-    cross_post_state = const.CROSS_POST_STATE_PENDING if should_cross_post else None
-
     kwargs = {
         "videos": final_video_paths,
         "combined_videos": combined_video_paths,
@@ -2007,37 +942,11 @@ def _run_pipeline(
         "audio_duration": audio_duration,
         "subtitle_path": subtitle_path,
         "materials": downloaded_videos,
-        "cross_post_state": cross_post_state,
-        "cross_post_results": None,
-        "cross_post_error": None,
-        "cross_post_owner": _cross_post_process_owner if should_cross_post else None,
         "warnings": generation_warnings or None,
     }
     sm.state.update_task(
         task_id, state=const.TASK_STATE_COMPLETE, progress=100, **kwargs
     )
-
-    if should_cross_post:
-        scheduling_error = _schedule_cross_post(
-            task_id=task_id,
-            video_paths=final_video_paths,
-            params=params,
-            video_script=video_script,
-            platforms=platforms,
-            youtube_privacy_status=(
-                upload_post.upload_post_service.youtube_privacy_status
-            ),
-            # 固定排队时的受众选择，之后修改 WebUI 不应改变已排队视频的声明。
-            youtube_made_for_kids=(
-                upload_post.upload_post_service.youtube_made_for_kids
-            ),
-        )
-        # 队列满或线程池关闭属于同步可知的调度失败。任务状态已经由调度函数
-        # 更新，这里同步修正返回快照，避免调用方收到与后续查询不一致的 pending。
-        if scheduling_error:
-            kwargs["cross_post_state"] = const.CROSS_POST_STATE_FAILED
-            kwargs["cross_post_error"] = scheduling_error
-            kwargs["cross_post_owner"] = None
 
     return kwargs
 
@@ -2047,13 +956,7 @@ def start(
     params: VideoParams,
     stop_at: str = "video",
     voice_preview: dict | None = None,
-    loomloom_video_request: loomloom.LoomLoomConfirmedVideoRequest | None = None,
     allow_server_file_input: bool = False,
-    voxcpm_reference_audio: bytes | None = None,
-    voxcpm_prompt_audio: bytes | None = None,
-    voxcpm_prompt_text: str = "",
-    jalapeno_video_endpoint: volcengine_seedance.SeedanceEndpoint | None = None,
-    codex_image_context: codex_image.CodexImageContext | None = None,
 ):
     """
     执行任务流水线，并确保未预期异常也会转换成可查询的失败状态。
@@ -2068,15 +971,7 @@ def start(
                 params,
                 stop_at=stop_at,
                 voice_preview=voice_preview,
-                loomloom_video_request=loomloom_video_request,
                 allow_server_file_input=allow_server_file_input,
-                voxcpm_reference_audio=voxcpm_reference_audio,
-                voxcpm_prompt_audio=voxcpm_prompt_audio,
-                voxcpm_prompt_text=voxcpm_prompt_text,
-                **({"codex_image_context": codex_image_context}
-                   if codex_image_context is not None else {}),
-                **({"jalapeno_video_endpoint": jalapeno_video_endpoint}
-                   if jalapeno_video_endpoint is not None else {}),
             )
         except Exception as exc:
             logger.exception(

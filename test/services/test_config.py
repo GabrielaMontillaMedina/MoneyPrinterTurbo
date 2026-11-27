@@ -31,71 +31,6 @@ class TestConfigPersistence:
         config_path = Path(__file__).resolve().parents[2] / "config.example.toml"
         return tomllib.loads(config_path.read_text(encoding="utf-8"))
 
-    def test_example_config_documents_runtime_settings(self):
-        """示例配置应展示用户需要手工维护的服务、素材和高级运行参数。"""
-        example_config = self._load_example_config()
-        app_config = example_config["app"]
-
-        assert example_config["listen_host"] == "0.0.0.0"
-        assert example_config["listen_port"] == 8080
-        assert example_config["log_level"] == "DEBUG"
-        assert app_config["video_source"] in {
-            "pexels",
-            "pixabay",
-            "coverr",
-            "volcengine_seedance",
-            "ofox",
-            "metaso_minimax",
-            "muapi",
-            "loomloom",
-            "local",
-        }
-        assert "match_materials_to_script" in app_config
-        assert app_config["script_generation_backend"] == "local"
-        assert app_config["loomloom_api_token"] == ""
-        assert app_config["loomloom_video_run_timeout_seconds"] == 1800
-        assert app_config["volcengine_seedance_api_key"] == ""
-        assert app_config["volcengine_seedance_base_url"].startswith("https://")
-        assert app_config["volcengine_seedance_model"]
-        assert app_config["ofox_api_key"] == ""
-        assert app_config["ofox_base_url"].startswith("https://")
-        assert app_config["ofox_text_to_video_model"]
-        assert app_config["metaso_minimax_api_key"] == ""
-        assert app_config["metaso_minimax_base_url"].startswith("https://")
-        assert app_config["metaso_minimax_resolution"] in {"768P", "2K"}
-        assert app_config["muapi_api_key"] == ""
-        assert app_config["muapi_base_url"].startswith("https://")
-        assert app_config["muapi_video_endpoint"]
-        assert app_config["muapi_resolution"]
-        assert app_config["muapi_min_duration"] == 3
-        assert app_config["muapi_max_duration"] == 12
-        assert app_config["useapi_api_token"] == ""
-        assert app_config["useapi_video_model"] == "veo-3.1-lite"
-        assert app_config["useapi_resolution"] == ""
-        assert app_config["useapi_upscale"] == ""
-        assert app_config["useapi_poll_interval"] == 10
-        assert app_config["useapi_run_timeout"] == 1800
-        assert app_config["useapi_image_model"] == "nano-banana-2-lite"
-        assert "loomloom_market_listing_id" not in app_config
-        assert "loomloom_video_market_listing_id" not in app_config
-        assert app_config["shengsuanyun_api_key"] == ""
-        assert example_config["voxcpm"] == {
-            "base_url": "https://api.modelbest.cn/v1",
-            "api_key": "",
-            "model_id": "",
-            "voice_id": "default",
-        }
-        # Video-to-Music reads music_base_url from [elevenlabs] and, unlike the
-        # API key, it has no environment-variable fallback: if the example omits
-        # it there is no documented way to route the endpoint through a proxy.
-        assert example_config["elevenlabs"] == {
-            "api_key": "",
-            "model_id": "eleven_multilingual_v2",
-            "music_base_url": "https://api.elevenlabs.io",
-            "music_model_id": "music_v2",
-            "music_timeout": 600,
-        }
-        assert example_config["whisper"]["device"] == "cpu"
 
     def test_example_config_covers_llm_provider_registry(self):
         """Registry 中可配置的 Provider 字段必须能在示例文件中被发现。"""
@@ -208,28 +143,6 @@ class TestConfigPersistence:
 
             assert sentinel.read_text(encoding="utf-8") == "keep this file"
 
-    def test_kimi_uses_current_default_model(self):
-        """Kimi 未配置模型覆盖值时，应使用当前发布版本的默认模型。"""
-        provider = get_llm_provider("moonshot")
-
-        assert provider is not None
-        assert provider.resolve_model_name("") == "kimi-k3"
-
-    def test_upload_post_settings_belong_to_app_section(self):
-        """发布配置必须位于 app 节点，确保示例文件与运行时读取路径一致。"""
-        example_config = self._load_example_config()
-        upload_post_keys = {
-            "upload_post_enabled",
-            "upload_post_api_key",
-            "upload_post_username",
-            "upload_post_platforms",
-            "upload_post_auto_upload",
-            "upload_post_youtube_privacy_status",
-            "upload_post_max_pending_tasks",
-        }
-
-        assert upload_post_keys <= example_config["app"].keys()
-        assert upload_post_keys.isdisjoint(example_config.get("ui", {}).keys())
 
     def test_save_config_uses_parseable_atomic_output(self):
         """

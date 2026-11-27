@@ -6,3 +6,28 @@ toolbarMode = "minimal"
 
 [logger]
 hideWelcomeMessage = true
+
+# Encuadre — grafito y cobalto. La paleta completa está documentada en webui/encuadre.css.
+[theme]
+base = "light"
+primaryColor = "#2547D0"
+backgroundColor = "#F4F4F1"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#111111"
+linkColor = "#1F3FBF"
+borderColor = "#DEDED8"
+showWidgetBorder = true
+baseRadius = "8px"
+buttonRadius = "8px"
+font = "Inter Tight:https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700&display=swap, sans-serif"
+headingFont = "Inter Tight:https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700&display=swap, sans-serif"
+codeFont = "JetBrains Mono:https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap, monospace"
+greenColor = "#1E8A4C"
+orangeColor = "#B45309"
+redColor = "#C0362C"
+blueColor = "#2547D0"
+
+[theme.sidebar]
+backgroundColor = "#F4F4F1"
+secondaryBackgroundColor = "#FFFFFF"
+borderColor = "#DEDED8"

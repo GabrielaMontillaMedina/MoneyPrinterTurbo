@@ -34,25 +34,11 @@ _PIPELINE_STAGES = ("script", "terms", "audio", "subtitle", "materials", "video"
 _CUSTOM_AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
 _BATCH_FILE_MAX_BYTES = 1024 * 1024
 _BATCH_TASK_MAX_COUNT = 100
-# 单任务 argparse 和批量清单必须共享同一来源集合。此前两处手工维护导致
-# openai_image 只在单任务入口可用；集中定义后，新增 Provider 不会再次遗漏
-# 批量校验。这里仅包含 CLI 已公开支持的来源，不强行暴露 WebUI 专属流程。
+# 单任务 argparse 和批量清单共享同一来源集合（仅免费素材源）。
 _CLI_VIDEO_SOURCES = (
     "pexels",
     "pixabay",
     "coverr",
-    "aigei",
-    "wavespeed",
-    "volcengine_seedance",
-    "ofox",
-    "infistar",
-    "jalapeno",
-    "metaso_minimax",
-    "muapi",
-    "useapi",
-    "openai_image",
-    "codex_image",
-    "useapi_image",
     "local",
 )
 
@@ -234,30 +220,19 @@ def _image_motion(value: str) -> str:
     return normalized
 
 
-# 只有这些取值会请求外部音乐生成服务，因此只有它们消费配乐提示词。取值需与
-# app/services/task.py 的 _VIDEO_MUSIC_PROVIDERS 保持一致；集中定义后，新增
-# 配乐供应商不会再次遗漏 --bgm-type 校验、批量校验和提示词参数。
-_CLI_MUSIC_BGM_TYPES = ("sonilo", "elevenlabs")
-_BGM_TYPE_CHOICES_TEXT = "none, random, custom, " + ", ".join(_CLI_MUSIC_BGM_TYPES)
-_BGM_TYPE_METAVAR = "{none,random,custom," + ",".join(_CLI_MUSIC_BGM_TYPES) + "}"
+_BGM_TYPE_CHOICES_TEXT = "none, random, custom"
+_BGM_TYPE_METAVAR = "{none,random,custom}"
 
 
 def _bgm_type(value: str) -> str:
     normalized = value.strip().lower()
     if normalized == "none":
         return ""
-    if normalized in {"", "random", "custom", *_CLI_MUSIC_BGM_TYPES}:
+    if normalized in {"", "random", "custom"}:
         return normalized
     raise argparse.ArgumentTypeError(
         f"bgm-type must be one of: {_BGM_TYPE_CHOICES_TEXT}"
     )
-
-
-def _useapi_image_needs_confirmation() -> bool:
-    """Kling image models spend Kling credits; Nano Banana models do not."""
-    from app.services import useapi
-
-    return useapi.image_requires_confirmation()
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -384,70 +359,6 @@ Batch manifests:
         choices=_PIPELINE_STAGES,
         help="stop after this pipeline stage; see the stage order below",
     )
-    material_group.add_argument(
-        "--confirm-aigei-charge",
-        action="store_true",
-        help="allow Aigei to charge copper coins for stock video downloads",
-    )
-    material_group.add_argument(
-        "--confirm-wavespeed-charge",
-        action="store_true",
-        help=(
-            "confirm that WaveSpeed video generation creates paid tasks; required "
-            "with --video-source wavespeed for materials or video output"
-        ),
-    )
-    material_group.add_argument(
-        "--confirm-seedance-charge",
-        action="store_true",
-        help=(
-            "confirm that Volcano Engine Seedance creates paid Ark tasks; required "
-            "with --video-source volcengine_seedance for materials or video output"
-        ),
-    )
-    material_group.add_argument(
-        "--confirm-jalapeno-charge", action="store_true",
-        help="confirm paid Jalapeno Cloud video generation for materials or video output",
-    )
-    material_group.add_argument(
-        "--confirm-infistar-charge", action="store_true",
-        help="confirm paid Infistar video generation for materials or video output",
-    )
-    material_group.add_argument(
-        "--confirm-ofox-charge",
-        action="store_true",
-        help=(
-            "confirm that OFox video generation creates paid tasks; required "
-            "with --video-source ofox for materials or video output"
-        ),
-    )
-    material_group.add_argument(
-        "--confirm-metaso-minimax-charge",
-        action="store_true",
-        help=(
-            "confirm that Metaso MiniMax H3 creates paid video tasks; required "
-            "with --video-source metaso_minimax for materials or video output"
-        ),
-    )
-    material_group.add_argument(
-        "--confirm-muapi-charge",
-        action="store_true",
-        help=(
-            "confirm that MuAPI video generation creates paid tasks; required "
-            "with --video-source muapi for materials or video output"
-        ),
-    )
-    material_group.add_argument(
-        "--confirm-useapi-charge",
-        action="store_true",
-        help=(
-            "confirm that useapi.net videos and Kling images spend credits on "
-            "your own Google AI plan, Kling AI account or Dreamina account; "
-            "required with --video-source useapi, and with useapi_image when "
-            "useapi_image_model is a Kling model, for materials or video output"
-        ),
-    )
-
     video_group = parser.add_argument_group("video output")
     video_group.add_argument(
         "--video-count",
@@ -533,9 +444,8 @@ Batch manifests:
             f"config.toml, otherwise {DEFAULT_VOICE_NAME}. A saved "
             "[ui].voice_mode of 'none' or 'upload' resolves to no-voice "
             "instead, unless this option is given. "
-            "Use 'no-voice' for silent output. Provider-specific identifiers "
-            "use prefixes such as gemini:, mimo:, elevenlabs:, chatterbox:, "
-            "kokoro:, and voxcpm:"
+            "Use 'no-voice' for silent output. Only free Edge TTS voices are "
+            "supported"
         ),
     )
     audio_group.add_argument(
@@ -572,23 +482,8 @@ Batch manifests:
         default=None,
         metavar=_BGM_TYPE_METAVAR,
         help=(
-            "background music mode; Sonilo reads its API key from config.toml or "
-            "SONILO_API_KEY, ElevenLabs from config.toml or ELEVENLABS_API_KEY; "
+            "background music mode from the local library; "
             "--bgm-file implies custom when omitted (default: random)"
-        ),
-    )
-    audio_group.add_argument(
-        "--sonilo-bgm-prompt",
-        default=None,
-        help="optional music style prompt for Sonilo, up to 2000 characters",
-    )
-    audio_group.add_argument(
-        "--video-music-prompt",
-        default=None,
-        help=(
-            "optional music style prompt for the selected AI background music "
-            "provider (sonilo or elevenlabs); the provider's own length limit "
-            "is enforced before generation"
         ),
     )
     audio_group.add_argument(
@@ -779,112 +674,11 @@ Batch manifests:
         )
     if not args.batch_file and args.video_source != "local" and has_video_materials:
         parser.error("--video-materials can only be used with --video-source local")
-    if (
-        not args.batch_file and args.video_source == "aigei"
-        and stage_requires_materials and not args.confirm_aigei_charge
-    ):
-        parser.error("--confirm-aigei-charge is required with --video-source aigei")
-    if (
-        not args.batch_file
-        and args.video_source == "wavespeed"
-        and stage_requires_materials
-        and not args.confirm_wavespeed_charge
-    ):
-        parser.error(
-            "--confirm-wavespeed-charge is required with "
-            "--video-source wavespeed"
-        )
-    if (
-        not args.batch_file
-        and args.video_source == "volcengine_seedance"
-        and stage_requires_materials
-        and not args.confirm_seedance_charge
-    ):
-        parser.error(
-            "--confirm-seedance-charge is required with "
-            "--video-source volcengine_seedance"
-        )
-    if (
-        not args.batch_file
-        and args.video_source == "ofox"
-        and stage_requires_materials
-        and not args.confirm_ofox_charge
-    ):
-        parser.error(
-            "--confirm-ofox-charge is required with --video-source ofox"
-        )
-    if (
-        not args.batch_file
-        and args.video_source == "metaso_minimax"
-        and stage_requires_materials
-        and not args.confirm_metaso_minimax_charge
-    ):
-        parser.error(
-            "--confirm-metaso-minimax-charge is required with "
-            "--video-source metaso_minimax"
-        )
-    if (
-        not args.batch_file
-        and args.video_source == "muapi"
-        and stage_requires_materials
-        and not args.confirm_muapi_charge
-    ):
-        parser.error(
-            "--confirm-muapi-charge is required with --video-source muapi"
-        )
-    if (
-        not args.batch_file
-        and args.video_source == "useapi"
-        and stage_requires_materials
-        and not args.confirm_useapi_charge
-    ):
-        parser.error(
-            "--confirm-useapi-charge is required with --video-source useapi"
-        )
-    if (
-        not args.batch_file
-        and args.video_source == "useapi_image"
-        and stage_requires_materials
-        and not args.confirm_useapi_charge
-        and _useapi_image_needs_confirmation()
-    ):
-        parser.error(
-            "--confirm-useapi-charge is required with --video-source "
-            "useapi_image when useapi_image_model is a Kling model"
-        )
-
-    if (not args.batch_file and args.video_source == "infistar"
-            and stage_requires_materials and not args.confirm_infistar_charge):
-        parser.error("--confirm-infistar-charge is required with --video-source infistar")
-    if (not args.batch_file and args.video_source == "jalapeno"
-            and stage_requires_materials and not args.confirm_jalapeno_charge):
-        parser.error("--confirm-jalapeno-charge is required with --video-source jalapeno")
-
     if args.bgm_file:
         if args.bgm_type in (None, "custom"):
             args.bgm_type = "custom"
         elif not args.batch_file:
             parser.error("--bgm-file can only be combined with --bgm-type custom")
-
-    if args.sonilo_bgm_prompt:
-        if args.bgm_type in (None, "sonilo"):
-            args.bgm_type = "sonilo"
-        elif not args.batch_file:
-            parser.error(
-                "--sonilo-bgm-prompt can only be combined with --bgm-type sonilo"
-            )
-
-    # 提示词字段本身与供应商无关，所以不像 Sonilo 专用参数那样推断 bgm_type：
-    # 推断出来的供应商可能不是用户想要的那个。必须显式选择 AI 配乐供应商，
-    # 否则该提示词会被静默丢弃。批量清单仍可按任务单独设置该字段。
-    if (
-        not args.batch_file
-        and args.video_music_prompt
-        and args.bgm_type not in _CLI_MUSIC_BGM_TYPES
-    ):
-        parser.error(
-            "--video-music-prompt requires --bgm-type sonilo or elevenlabs"
-        )
 
     if (
         not args.batch_file
@@ -1036,8 +830,6 @@ def build_video_params(args: argparse.Namespace) -> VideoParams:
         "bgm_type",
         "bgm_file",
         "bgm_volume",
-        "sonilo_bgm_prompt",
-        "video_music_prompt",
         "font_name",
         "subtitle_position",
         "subtitle_display_mode",
@@ -1259,15 +1051,6 @@ def _validate_batch_task_params(
     *,
     stop_at: str,
     custom_position_is_explicit: bool,
-    wavespeed_charge_confirmed: bool,
-    seedance_charge_confirmed: bool,
-    ofox_charge_confirmed: bool,
-    metaso_minimax_charge_confirmed: bool,
-    muapi_charge_confirmed: bool,
-    infistar_charge_confirmed: bool = False,
-    jalapeno_charge_confirmed: bool = False,
-    useapi_charge_confirmed: bool = False,
-    aigei_charge_confirmed: bool = False,
 ) -> None:
     if not params.video_subject.strip() and not params.video_script.strip():
         raise ValueError("one of video_subject or video_script is required")
@@ -1300,72 +1083,6 @@ def _validate_batch_task_params(
         )
     if params.video_source != "local" and params.video_materials:
         raise ValueError("video_materials can only be used with video_source=local")
-    if (
-        params.video_source == "aigei" and stop_at in {"materials", "video"}
-        and not aigei_charge_confirmed
-    ):
-        raise ValueError("--confirm-aigei-charge is required with video_source=aigei")
-    if (
-        params.video_source == "wavespeed"
-        and stop_at in {"materials", "video"}
-        and not wavespeed_charge_confirmed
-    ):
-        raise ValueError(
-            "--confirm-wavespeed-charge is required for WaveSpeed video generation"
-        )
-    if (
-        params.video_source == "volcengine_seedance"
-        and stop_at in {"materials", "video"}
-        and not seedance_charge_confirmed
-    ):
-        raise ValueError(
-            "--confirm-seedance-charge is required for Volcano Engine Seedance"
-        )
-    if (
-        params.video_source == "ofox"
-        and stop_at in {"materials", "video"}
-        and not ofox_charge_confirmed
-    ):
-        raise ValueError("--confirm-ofox-charge is required for OFox video generation")
-    if (
-        params.video_source == "metaso_minimax"
-        and stop_at in {"materials", "video"}
-        and not metaso_minimax_charge_confirmed
-    ):
-        raise ValueError(
-            "--confirm-metaso-minimax-charge is required for Metaso MiniMax H3"
-        )
-    if (
-        params.video_source == "muapi"
-        and stop_at in {"materials", "video"}
-        and not muapi_charge_confirmed
-    ):
-        raise ValueError("--confirm-muapi-charge is required for MuAPI video generation")
-    if (
-        params.video_source == "useapi"
-        and stop_at in {"materials", "video"}
-        and not useapi_charge_confirmed
-    ):
-        raise ValueError(
-            "--confirm-useapi-charge is required for useapi.net video generation"
-        )
-    if (
-        params.video_source == "useapi_image"
-        and stop_at in {"materials", "video"}
-        and not useapi_charge_confirmed
-        and _useapi_image_needs_confirmation()
-    ):
-        raise ValueError(
-            "--confirm-useapi-charge is required for useapi.net Kling images"
-        )
-
-    if (params.video_source == "infistar" and stop_at in {"materials", "video"}
-            and not infistar_charge_confirmed):
-        raise ValueError("--confirm-infistar-charge is required for Infistar video generation")
-    if (params.video_source == "jalapeno" and stop_at in {"materials", "video"}
-            and not jalapeno_charge_confirmed):
-        raise ValueError("--confirm-jalapeno-charge is required for Jalapeno Cloud video generation")
-
     if stop_at == "subtitle" and not params.subtitle_enabled:
         raise ValueError("stop_at=subtitle cannot be combined with disabled subtitles")
     if params.subtitle_position not in _SUBTITLE_POSITION_VALUES:
@@ -1425,16 +1142,10 @@ def _validate_batch_task_params(
         if value is not None and value < 1:
             raise ValueError(f"{name} must be >= 1")
 
-    if params.bgm_type not in {"", "random", "custom", *_CLI_MUSIC_BGM_TYPES}:
+    if params.bgm_type not in {"", "random", "custom"}:
         raise ValueError(f"bgm_type must be one of: {_BGM_TYPE_CHOICES_TEXT}")
     if params.bgm_file and params.bgm_type != "custom":
         raise ValueError("bgm_file requires bgm_type=custom")
-    if params.sonilo_bgm_prompt and params.bgm_type != "sonilo":
-        raise ValueError("sonilo_bgm_prompt requires bgm_type=sonilo")
-    if params.video_music_prompt and params.bgm_type not in _CLI_MUSIC_BGM_TYPES:
-        raise ValueError(
-            "video_music_prompt requires bgm_type=sonilo or elevenlabs"
-        )
 
 
 def _build_batch_tasks(args: argparse.Namespace) -> list[VideoParams]:
@@ -1479,17 +1190,6 @@ def _build_batch_tasks(args: argparse.Namespace) -> list[VideoParams]:
                     args.custom_position is not None
                     or "custom_position" in override_fields
                 ),
-                seedance_charge_confirmed=args.confirm_seedance_charge,
-                wavespeed_charge_confirmed=args.confirm_wavespeed_charge,
-                ofox_charge_confirmed=args.confirm_ofox_charge,
-                metaso_minimax_charge_confirmed=(
-                    args.confirm_metaso_minimax_charge
-                ),
-                muapi_charge_confirmed=args.confirm_muapi_charge,
-                infistar_charge_confirmed=args.confirm_infistar_charge,
-                jalapeno_charge_confirmed=args.confirm_jalapeno_charge,
-                useapi_charge_confirmed=args.confirm_useapi_charge,
-                aigei_charge_confirmed=args.confirm_aigei_charge,
             )
         except (TypeError, ValueError) as exc:
             raise ValueError(f"invalid batch task {index}: {exc}") from exc

@@ -60,44 +60,6 @@ def test_cli_motion_uses_saved_value_but_explicit_argument_wins():
         cli.parse_args(args + ["--image-motion", "bad"])
 
 
-@pytest.mark.parametrize("motion", [ImageMotion.static, ImageMotion.zoom])
-def test_task_passes_motion_to_local_and_generated_images(motion):
-    params = VideoParams(video_subject="test", video_source="local", image_motion=motion)
-    with patch.object(video, "preprocess_video", return_value=[MaterialInfo(url="local.mp4")]) as preprocess:
-        assert task.get_video_materials("motion-test", params, [], 2) == ["local.mp4"]
-        assert preprocess.call_args.kwargs["image_motion"] == motion
-    params.video_source = "openai_image"
-    with patch.object(material, "download_videos", return_value=["generated.mp4"]) as download:
-        assert task.get_video_materials("motion-test", params, ["scene"], 2) == ["generated.mp4"]
-        assert download.call_args.kwargs["image_motion"] == motion
-
-
-def test_generated_image_motion_reaches_renderer_without_extra_paid_requests(tmp_path):
-    item = MaterialInfo(provider="openai_image", url=str(tmp_path / "scene.png"), duration=2)
-    with (
-        patch.object(material, "generate_images_openai", return_value=[item]) as generate,
-        patch.object(video, "render_image_zoom_video", return_value="static.mp4") as render,
-        patch.object(material, "_persist_material_sources"),
-    ):
-        paths = material.download_videos(
-            "motion-test", ["first", "unused"], source="openai_image",
-            audio_duration=2, max_clip_duration=2, image_motion="static",
-        )
-    assert paths == ["static.mp4"]
-    generate.assert_called_once()
-    assert render.call_args.kwargs["image_motion"] == "static"
-
-
-def test_invalid_motion_is_rejected_before_paid_image_generation():
-    with patch.object(material, "generate_images_openai") as generate:
-        with pytest.raises(ValueError, match="ImageMotion"):
-            material.download_videos(
-                "motion-test", ["scene"], source="openai_image",
-                audio_duration=2, image_motion="invalid",
-            )
-    generate.assert_not_called()
-
-
 def _white_width(frame):
     _, x = np.where(frame.min(axis=2) > 220)
     return int(x.max() - x.min() + 1)
@@ -150,7 +112,6 @@ def test_failed_motion_render_keeps_previous_output_and_removes_partial_file(tmp
             video.render_image_zoom_video(str(source), 0.2, image_motion=motion)
     assert Path(output).read_bytes() == completed
     assert not list(tmp_path.glob(".image-zoom-*.mp4"))
-
 
 
 def _white_span(frame, dark=20):

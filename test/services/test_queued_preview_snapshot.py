@@ -43,21 +43,3 @@ def test_queued_generation_keeps_the_submitted_subtitle_timeline():
             release.set()
 
 
-def test_queued_aigei_generation_stops_if_the_confirmed_key_changes(monkeypatch):
-    monkeypatch.setitem(config.app, "aigei_api_key", "confirmed-key")
-    with (
-        patch.object(webui_task._task_manager, "add_task") as enqueue,
-        patch.object(webui_task.tm, "start", return_value={}) as pipeline,
-        patch.object(webui_task.sm.state, "update_task"),
-        patch.object(webui_task.sm.state, "get_task", return_value=None),
-    ):
-        webui_task.submit_generation(
-            "queued-aigei", VideoParams(video_subject="Fixture", video_source="aigei"),
-            capture_logs=False,
-        )
-        monkeypatch.setitem(config.app, "aigei_api_key", "replacement-key")
-        worker = enqueue.call_args.args[0]
-        result = worker(**enqueue.call_args.kwargs)
-
-    pipeline.assert_not_called()
-    assert result["error_key"] == "aigei.charge_changed"

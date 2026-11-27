@@ -59,13 +59,11 @@ class TestPartialBatchResults(unittest.TestCase):
                 (tm.task_artifacts, "patch_script_data", {}),
                 (tm.video, "combine_videos", {"side_effect": combine}),
                 (tm.video, "generate_video", {"side_effect": render}),
-                (tm.upload_post.upload_post_service, "is_configured", {"return_value": False}),
             ):
                 stack.enter_context(patch.object(owner, name, **options))
-            schedule = stack.enter_context(patch.object(tm, "_schedule_cross_post"))
             result = tm.start(task_id, params, stop_at=stop_at)
-            schedule.assert_not_called()
         return result, checkpoints
+
 
     def test_failure_returns_only_completed_videos_and_the_failed_index(self):
         for stage in ("combine", "render"):

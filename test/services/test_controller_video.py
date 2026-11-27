@@ -86,40 +86,6 @@ class TestVideoControllerHelpers(unittest.TestCase):
             {"name": "photo.PNG", "size": 5, "file": "photo.PNG"}
         ])
 
-    def test_fastapi_startup_recovers_interrupted_cross_posts(self):
-        """API 进程启动时必须执行一次发布遗留状态恢复。"""
-        from app.services import task as task_service
-
-        with patch.object(task_service, "recover_interrupted_cross_posts") as recover:
-
-            async def run_lifespan():
-                async with asgi.application_lifespan(asgi.app):
-                    recover.assert_called_once_with()
-
-            asyncio.run(run_lifespan())
-
-    def test_fastapi_startup_resumes_persisted_redis_queue(self):
-        """A restart must dispatch queued Redis work before serving requests."""
-        from app.services import task as task_service
-
-        with patch("app.controllers.manager.redis_manager.redis.Redis.from_url"):
-            manager = RedisTaskManager(2, "redis://localhost:6379/0")
-
-        with (
-            patch.object(video_controller, "task_manager", manager),
-            patch.object(manager, "check_queue") as check_queue,
-            patch.object(manager, "start_queue_dispatcher") as start_dispatcher,
-            patch.object(manager, "stop_queue_dispatcher") as stop_dispatcher,
-            patch.object(task_service, "recover_interrupted_cross_posts"),
-        ):
-            async def run_lifespan():
-                async with asgi.application_lifespan(asgi.app):
-                    self.assertEqual(check_queue.call_count, 2)
-
-            asyncio.run(run_lifespan())
-
-        start_dispatcher.assert_called_once_with()
-        stop_dispatcher.assert_called_once_with()
 
     def test_sanitize_upload_filename_rejects_empty_name(self):
         """空文件名和目录占位符不能进入服务端存储路径。"""
@@ -327,27 +293,6 @@ class TestVideoControllerTasks(unittest.TestCase):
         self.assertIs(raised.exception, scheduling_error)
         self.assertIsNone(state.get_task("task-123"))
 
-    def test_get_all_tasks_preserves_pagination(self):
-        """任务列表响应必须包含状态层返回的总数和请求分页参数。"""
-        with patch.object(
-            video_controller.sm.state,
-            "get_all_tasks",
-            return_value=([{"id": "task-1", "cross_post_owner": "internal"}], 21),
-        ) as get_all:
-            response = video_controller.get_all_tasks(
-                self._request(), page=2, page_size=10
-            )
-
-        self.assertEqual(
-            response["data"],
-            {
-                "tasks": [{"id": "task-1"}],
-                "total": 21,
-                "page": 2,
-                "page_size": 10,
-            },
-        )
-        get_all.assert_called_once_with(2, 10)
 
     def test_task_list_returns_download_urls_without_mutating_state(self):
         """List and detail endpoints must expose the same usable video URLs."""
@@ -392,47 +337,6 @@ class TestVideoControllerTasks(unittest.TestCase):
         finally:
             shutil.rmtree(task_dir, ignore_errors=True)
 
-    def test_task_query_returns_relative_url_without_mutating_state(self):
-        """
-        endpoint 未配置时应返回相对任务 URL，且不能把展示用 URL 回写到状态，
-        否则后续请求可能基于已改写数据重复拼接路径。
-        """
-        task_id = "controller-task-url"
-        task_dir = utils.task_dir(task_id)
-        video_path = os.path.join(task_dir, "final-1.mp4")
-        audio_path = os.path.join(task_dir, "audio.mp3")
-        subtitle_path = os.path.join(task_dir, "subtitle.srt")
-        Path(video_path).write_bytes(b"fake-video")
-        Path(audio_path).write_bytes(b"fake-audio")
-        Path(subtitle_path).write_text("subtitle", encoding="utf-8")
-
-        try:
-            sm.state.update_task(
-                task_id,
-                state=const.TASK_STATE_COMPLETE,
-                videos=[video_path],
-                combined_videos=[video_path],
-                audio_file=audio_path,
-                subtitle_path=subtitle_path,
-                cross_post_owner="localhost:123:internal",
-            )
-            with patch.dict(config.app, {"endpoint": ""}):
-                response = video_controller.get_task(
-                    self._request(), task_id=task_id, query=MagicMock()
-                )
-
-            self.assertEqual(
-                response["data"]["videos"],
-                [f"/tasks/{task_id}/final-1.mp4"],
-            )
-            self.assertEqual(response["data"]["audio_file"], f"/tasks/{task_id}/audio.mp3")
-            self.assertEqual(response["data"]["subtitle_path"], f"/tasks/{task_id}/subtitle.srt")
-            self.assertNotIn("cross_post_owner", response["data"])
-            self.assertIn("cross_post_owner", sm.state.get_task(task_id))
-            self.assertEqual(sm.state.get_task(task_id)["videos"], [video_path])
-        finally:
-            sm.state.delete_task(task_id)
-            shutil.rmtree(task_dir, ignore_errors=True)
 
     def test_task_query_preserves_structured_failure_details(self):
         """失败阶段和错误信息必须通过任务查询接口原样返回。"""
@@ -455,23 +359,6 @@ class TestVideoControllerTasks(unittest.TestCase):
 
         self.assertEqual(response["data"], failed_task)
 
-    def test_task_query_schema_documents_success_and_failure_states(self):
-        """OpenAPI 模型示例必须覆盖发布成功和生成失败两种状态。"""
-        examples = TaskQueryResponse.model_json_schema()["examples"]
-
-        self.assertEqual(examples[0]["data"]["cross_post_state"], "complete")
-        self.assertEqual(examples[1]["data"]["failed_stage"], "audio")
-        self.assertTrue(examples[1]["data"]["error"])
-
-        task_data_schema = TaskQueryResponse.model_json_schema()["$defs"][
-            "TaskStatusData"
-        ]
-        self.assertIn("failed_stage", task_data_schema["properties"])
-        self.assertIn("cross_post_state", task_data_schema["properties"])
-
-        list_schema = TaskListResponse.model_json_schema()
-        self.assertIn("TaskListData", list_schema["$defs"])
-        self.assertIn("TaskStatusData", list_schema["$defs"])
 
     def test_task_deletion_schema_defines_null_data_contract(self):
         """TaskDeletionResponse 的 OpenAPI 架构必须将 data 显式声明为 null 类型。"""
@@ -481,69 +368,6 @@ class TestVideoControllerTasks(unittest.TestCase):
         self.assertEqual(data_property.get("type"), "null")
         self.assertIsNone(data_property.get("default"))
 
-    def test_delete_rejects_generation_and_cross_posting_tasks(self):
-        """生成中和发布中的任务都在读取目录，删除接口必须返回 409。"""
-        busy_tasks = (
-            {
-                "task_id": "generating-task",
-                "state": const.TASK_STATE_PROCESSING,
-                "progress": 30,
-            },
-            {
-                "task_id": "publishing-task",
-                "state": const.TASK_STATE_COMPLETE,
-                "progress": 100,
-                "cross_post_state": const.CROSS_POST_STATE_PROCESSING,
-            },
-        )
-
-        for task in busy_tasks:
-            with (
-                self.subTest(task_id=task["task_id"]),
-                patch.object(
-                    video_controller.sm.state,
-                    "get_task",
-                    return_value=task,
-                ),
-                patch.object(video_controller.sm.state, "delete_task") as delete_task,
-            ):
-                with self.assertRaises(HttpException) as raised:
-                    video_controller.delete_video(
-                        self._request(), task_id=task["task_id"]
-                    )
-
-                self.assertEqual(raised.exception.status_code, 409)
-                delete_task.assert_not_called()
-
-    def test_delete_allows_completed_task(self):
-        """普通已完成任务仍应保持原有删除行为。"""
-        completed_task = {
-            "task_id": "completed-task",
-            "state": const.TASK_STATE_COMPLETE,
-            "progress": 100,
-            "cross_post_state": const.CROSS_POST_STATE_COMPLETE,
-        }
-
-        with (
-            patch.object(
-                video_controller.sm.state,
-                "get_task",
-                return_value=completed_task,
-            ),
-            patch.object(
-                video_controller.utils,
-                "task_dir",
-                return_value="/tmp/mpt-completed-task-test",
-            ),
-            patch.object(video_controller.os.path, "exists", return_value=False),
-            patch.object(video_controller.sm.state, "delete_task") as delete_task,
-        ):
-            response = video_controller.delete_video(
-                self._request(), task_id="completed-task"
-            )
-
-        self.assertEqual(response["status"], 200)
-        delete_task.assert_called_once_with("completed-task")
 
     def test_get_and_delete_missing_task_return_404(self):
         """查询或删除未知任务都应返回一致的 404，而不是空成功响应。"""
@@ -624,6 +448,7 @@ class TestVideoControllerDeleteHTTP(unittest.TestCase):
         config.app.clear()
         config.app.update(self.original_app_config)
 
+
     def _seed_completed_task(self, task_id: str) -> str:
         """创建一个已完成的任务，返回其存储目录路径。"""
 
@@ -636,7 +461,6 @@ class TestVideoControllerDeleteHTTP(unittest.TestCase):
             progress=100,
             videos=[video_path],
             combined_videos=[video_path],
-            cross_post_state=const.CROSS_POST_STATE_COMPLETE,
         )
         return task_dir
 

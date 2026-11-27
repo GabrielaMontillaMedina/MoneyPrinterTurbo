@@ -11,15 +11,6 @@ from app.services import task as tm
 class TestIsTaskBusyDefensiveDefault(unittest.TestCase):
     """is_task_busy() must keep tasks whose state is unparseable."""
 
-    def setUp(self):
-        # The registry is process-wide; clear it so cross-post futures
-        # left behind by earlier tests cannot affect the assertions.
-        with tm._cross_post_registry_lock:
-            tm._cross_post_futures.clear()
-
-    def tearDown(self):
-        with tm._cross_post_registry_lock:
-            tm._cross_post_futures.clear()
 
     def test_string_state_is_treated_as_busy(self):
         # Older Redis snapshots can surface the state as a string. The
@@ -35,32 +26,11 @@ class TestIsTaskBusyDefensiveDefault(unittest.TestCase):
         self.assertTrue(tm.is_task_busy({"state": None}))
         self.assertTrue(tm.is_task_busy({"state": "not-an-int"}))
 
-    def test_string_state_with_idle_cross_post_still_busy(self):
-        # The previous code path returned False here, which let the
-        # delete API silently cancel in-flight tasks.
-        self.assertTrue(
-            tm.is_task_busy(
-                {
-                    "state": "processing",
-                    "cross_post_state": tm.const.CROSS_POST_STATE_COMPLETE,
-                }
-            )
-        )
 
     def test_integer_processing_state_remains_busy(self):
         # Existing happy path stays unchanged.
         self.assertTrue(tm.is_task_busy({"state": tm.const.TASK_STATE_PROCESSING}))
 
-    def test_integer_complete_with_idle_cross_post_remains_idle(self):
-        # Existing happy path stays unchanged.
-        self.assertFalse(
-            tm.is_task_busy(
-                {
-                    "state": tm.const.TASK_STATE_COMPLETE,
-                    "cross_post_state": tm.const.CROSS_POST_STATE_COMPLETE,
-                }
-            )
-        )
 
     def test_none_task_remains_idle(self):
         # The existing None guard at the top of is_task_busy still wins.

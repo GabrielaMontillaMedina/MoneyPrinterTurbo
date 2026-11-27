@@ -19,13 +19,7 @@ from unittest.mock import patch
 
 import httpx
 import pytest
-from dashscope.api_entities.dashscope_response import (
-    DashScopeAPIResponse,
-    GenerationResponse,
-)
 from fastapi.testclient import TestClient
-from google import genai
-from google.genai import types as genai_types
 from openai import OpenAI
 
 from app import asgi
@@ -44,25 +38,9 @@ SOCIAL = {
 }
 
 OPENAI = {
-    "llm_provider": "openai",
-    "openai_api_key": "test-key",
-    "openai_base_url": "https://llm.example/v1",
-    "openai_model_name": "test-model",
-}
-MODELSCOPE = {
-    "llm_provider": "modelscope",
-    "modelscope_api_key": "test-key",
-    "modelscope_model_name": "test-model",
-}
-GEMINI = {
-    "llm_provider": "gemini",
-    "gemini_api_key": "test-key",
-    "gemini_model_name": "test-model",
-}
-QWEN = {
-    "llm_provider": "qwen",
-    "qwen_api_key": "test-key",
-    "qwen_model_name": "test-model",
+    "llm_provider": "ollama",
+    "ollama_base_url": "https://llm.example/v1",
+    "ollama_model_name": "test-model",
 }
 
 
@@ -102,18 +80,6 @@ def _chat_stream(finish_reason, text):
     )
 
 
-def _gemini_response(finish_reason, text):
-    return {
-        "candidates": [
-            {
-                "content": {"role": "model", "parts": [{"text": text}]},
-                "finishReason": finish_reason,
-                "index": 0,
-            }
-        ]
-    }
-
-
 def _openai_sdk(respond):
     """Patch llm.OpenAI with the real client on a mock HTTP transport."""
 
@@ -123,34 +89,6 @@ def _openai_sdk(respond):
         return OpenAI(**kwargs, http_client=transport)
 
     return patch.object(llm, "OpenAI", side_effect=create)
-
-
-def _gemini_sdk(respond):
-    """Patch google.genai.Client with the real client on a mock HTTP transport."""
-    real_client = genai.Client
-
-    def create(api_key, http_options=None):
-        transport = httpx.Client(transport=httpx.MockTransport(respond))
-        return real_client(
-            api_key=api_key,
-            http_options=genai_types.HttpOptions(httpx_client=transport),
-        )
-
-    return patch("google.genai.Client", side_effect=create)
-
-
-def _qwen_sdk(output):
-    response = GenerationResponse.from_api_response(
-        DashScopeAPIResponse(
-            status_code=200,
-            request_id="request-test",
-            code="",
-            message="",
-            output=output,
-            usage={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
-        )
-    )
-    return patch("dashscope.Generation.call", return_value=response)
 
 
 def _answer(sdk, settings):
@@ -174,35 +112,8 @@ def _stream(finish_reason, text):
     )
 
 
-def _gemini(finish_reason, text):
-    return _gemini_sdk(
-        lambda request: httpx.Response(200, json=_gemini_response(finish_reason, text))
-    )
-
-
-def _qwen_choices(finish_reason, text):
-    return _qwen_sdk(
-        {
-            "choices": [
-                {
-                    "finish_reason": finish_reason,
-                    "message": {"role": "assistant", "content": text},
-                }
-            ]
-        }
-    )
-
-
-def _qwen_text(finish_reason, text):
-    return _qwen_sdk({"text": text, "finish_reason": finish_reason})
-
-
 SHAPES = [
     pytest.param(_chat, OPENAI, "length", "stop", id="chat-completions"),
-    pytest.param(_stream, MODELSCOPE, "length", "stop", id="chat-completions-stream"),
-    pytest.param(_gemini, GEMINI, "MAX_TOKENS", "STOP", id="gemini"),
-    pytest.param(_qwen_choices, QWEN, "length", "stop", id="dashscope-choices"),
-    pytest.param(_qwen_text, QWEN, "length", "stop", id="dashscope-text"),
 ]
 
 

@@ -9,7 +9,6 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
-    StrictBool,
 )
 
 from app.config import config
@@ -144,10 +143,6 @@ class VideoParams(BaseModel):
     bgm_type: Optional[str] = "random"
     bgm_file: Optional[str] = ""
     bgm_volume: Optional[float] = Field(default=0.2, allow_inf_nan=False)
-    # 视频配乐供应商共用提示词，WebUI 新任务统一写入该字段。保留下面的
-    # Sonilo 专用字段以兼容旧任务记录和现有 CLI 参数。
-    video_music_prompt: str = Field(default="", max_length=2000)
-    sonilo_bgm_prompt: str = Field(default="", max_length=2000)
 
     subtitle_enabled: Optional[bool] = True
     subtitle_position: Optional[str] = config.ui.get(
@@ -302,11 +297,6 @@ class TaskVideoRequest(VideoParams, BaseModel):
     video_count: int = Field(default=1, ge=1, le=5)
     video_clip_duration: int = Field(default=5, ge=1, le=15)
     n_threads: Optional[int] = Field(default=2, ge=1, le=16)
-    confirm_aigei_charge: StrictBool = Field(
-        default=False,
-        exclude=True,
-        description="Allow Aigei to charge copper coins for this task's video downloads.",
-    )
 
     # A request without voice_name uses the same Edge voice as /audio and
     # /subtitle. Edge TTS accepts no empty voice, so with the empty default
@@ -365,11 +355,6 @@ class TaskStatusData(BaseModel):
     combined_videos: Optional[List[str]] = None
     failed_stage: Optional[str] = None
     error: Optional[str] = None
-    cross_post_state: Optional[
-        Literal["pending", "processing", "complete", "failed"]
-    ] = None
-    cross_post_results: Optional[List[dict[str, Any]]] = None
-    cross_post_error: Optional[str] = None
 
 
 class TaskListData(BaseModel):
@@ -436,10 +421,7 @@ class TaskResponse(BaseResponse):
 
 class TaskQueryResponse(BaseResponse):
     """
-    任务查询会返回生成状态和可选的跨平台发布状态。
-
-    生成失败时包含 `failed_stage` 和 `error`；生成完成后如果启用了自动发布，
-    `cross_post_state` 会依次进入 pending、processing、complete 或 failed。
+    任务查询会返回生成状态。生成失败时包含 `failed_stage` 和 `error`。
     """
 
     data: TaskStatusData
@@ -455,8 +437,6 @@ class TaskQueryResponse(BaseResponse):
                         "state": 1,
                         "progress": 100,
                         "videos": ["/tasks/example/final-1.mp4"],
-                        "cross_post_state": "complete",
-                        "cross_post_results": [{"success": True}],
                     },
                 },
                 {

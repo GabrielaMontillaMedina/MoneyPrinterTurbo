@@ -38,12 +38,6 @@ async def application_lifespan(_: FastAPI):
             "API key authentication is misconfigured: app.api_key must be a string"
         )
 
-    # 跨平台发布由当前进程线程池执行，不会在服务重启后恢复。启动时把 Redis
-    # 中确认已失去执行进程的活动状态收敛为失败，避免任务永久无法删除。
-    from app.services import task as task_service
-
-    task_service.recover_interrupted_cross_posts()
-
     # Redis queue entries persist across API restarts. No task_done callback
     # exists in the new process to dispatch them, so fill its worker slots now.
     from app.controllers.manager.redis_manager import RedisTaskManager
