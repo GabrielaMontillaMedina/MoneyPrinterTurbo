@@ -30,7 +30,7 @@ from app.config import config  # noqa: E402
 from app.models import const  # noqa: E402
 from app.models.schema import VideoAspect, VideoConcatMode, VideoParams  # noqa: E402
 from app.services import bgm as bgm_service  # noqa: E402
-from app.services import exporter, key_check, llm, modal_voice, shorts, voice, webui_task  # noqa: E402
+from app.services import exporter, key_check, llm, modal_voice, render_check, shorts, voice, webui_task  # noqa: E402
 from app.services import state as sm  # noqa: E402
 from app.utils import utils  # noqa: E402
 
@@ -920,6 +920,27 @@ def _save_ollama():
     refresh_ollama()
 
 
+@st.cache_data(show_spinner=False)
+def working_codecs() -> list[str]:
+    """Codificadores que funcionan de verdad en este equipo (se comprueba una vez)."""
+    return [c for c in render_check.CODEC_LABELS if render_check.available(c)]
+
+
+def _run_benchmark():
+    if webui_task.is_busy():
+        st.session_state["bench_msg"] = "Espera a que termine el video: medir ahora lo haría más lento."
+        return
+    results = render_check.benchmark([c for c in working_codecs()], seconds=10)
+    base = results.get("libx264")
+    parts = []
+    for codec, secs in results.items():
+        if secs is None:
+            continue
+        speed = f" · {base / secs:.1f}× más rápido" if base and codec != "libx264" else ""
+        parts.append(f"{render_check.CODEC_LABELS[codec]}: {secs:.1f} s{speed}")
+    st.session_state["bench_msg"] = "10 s de video 1080p → " + " | ".join(parts)
+
+
 def _save_groq_key():
     _persist({"groq_api_key": st.session_state.get("set_groq_key", "").strip()})
     cached_groq_check.clear()
@@ -1140,6 +1161,21 @@ def settings_page():
                 if source_keys(provider):
                     s_r.button("Verificar", key=f"verify_{provider}", on_click=_verify_key,
                                args=(provider,), use_container_width=True)
+
+        with st.container(border=True, key="card_12"):
+            md("<div class='sp-card-title'>Render<span class='meta'>cómo se codifica el MP4</span></div>")
+            codecs = working_codecs()
+            current_codec = config.app.get("video_codec", "libx264")
+            st.session_state.setdefault("set_codec", current_codec if current_codec in codecs else "libx264")
+            st.radio("Codificador", codecs, key="set_codec", format_func=render_check.CODEC_LABELS.get,
+                     on_change=lambda: _persist({"video_codec": st.session_state["set_codec"]}))
+            if "h264_qsv" in codecs:
+                md("<div class='sp-meta'>Tu procesador tiene Intel Quick Sync: codifica en la gráfica integrada, "
+                   "más rápido y dejando libre la CPU. Si fallara, se vuelve solo al procesador.</div>")
+            st.button("Medir velocidad (≈ 30 s)", key="bench", on_click=_run_benchmark,
+                      disabled=webui_task.is_busy())
+            if st.session_state.get("bench_msg"):
+                md(f"<div class='sp-meta'><span class='sp-dot ok'></span>{esc(st.session_state['bench_msg'])}</div>")
 
         with st.container(border=True, key="card_9"):
             md("<div class='sp-card-title'>Carpeta y almacenamiento<span class='meta'>en tu equipo</span></div>")
