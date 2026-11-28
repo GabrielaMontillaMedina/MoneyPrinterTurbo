@@ -118,6 +118,23 @@ _SUPPORTED_VIDEO_CODECS = (
     "h264_videotoolbox",
 )
 _runtime_disabled_video_codecs = set()
+# Calidad equivalente para los codificadores por hardware. libx264 ya usa CRF 23 por defecto;
+# sin esto Quick Sync codifica a su tasa de bits por defecto (baja para 1080p).
+_CODEC_QUALITY_ARGS = {
+    "h264_qsv": ["-global_quality", "21"],                 # ICQ ≈ CRF 21-23 de libx264
+    "h264_nvenc": ["-rc", "vbr", "-cq", "23"],
+    "h264_amf": ["-rc", "cqp", "-qp_i", "21", "-qp_p", "23"],
+}
+# Formato de píxel que acepta cada codificador (Quick Sync no admite yuv420p).
+_CODEC_PIX_FMT = {"h264_qsv": "nv12"}
+
+
+def _codec_quality_args(codec: str) -> list[str]:
+    return list(_CODEC_QUALITY_ARGS.get(codec, []))
+
+
+def _codec_pix_fmt(codec: str) -> str:
+    return _CODEC_PIX_FMT.get(codec, "yuv420p")
 # MoviePy pipes sRGB frames, and ffmpeg's default RGB→YUV matrix is BT.601 with no color tags,
 # while players and YouTube decode untagged HD as BT.709 and shift the colors. Convert with the
 # BT.709 matrix and tag the stream; setparams writes the tags the -color_* flags alone do not.
@@ -471,7 +488,11 @@ def _write_videofile_with_codec_fallback(
 
     effective_codec = _get_effective_video_codec(codec)
     try:
-        clip.write_videofile(output_file, codec=effective_codec, **kwargs)
+        encoder_kwargs = dict(kwargs)
+        quality = _codec_quality_args(effective_codec)
+        if quality:
+            encoder_kwargs["ffmpeg_params"] = list(kwargs.get("ffmpeg_params") or []) + quality
+        clip.write_videofile(output_file, codec=effective_codec, **encoder_kwargs)
         return effective_codec
     except Exception as exc:
         if effective_codec == _DEFAULT_VIDEO_CODEC:
@@ -669,7 +690,8 @@ def concat_video_clips_with_ffmpeg(
             "-vf",
             _BT709_VIDEO_FILTER,
             "-pix_fmt",
-            "yuv420p",
+            _codec_pix_fmt(codec),
+            *_codec_quality_args(codec),
         ]
         if max_duration is not None and max_duration > 0:
             command.extend(["-t", f"{max_duration:.3f}"])
