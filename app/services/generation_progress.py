@@ -27,6 +27,10 @@ class _Reporter:
         self.last_log_at = 0
 
     def publish(self, phase, *, reset=False, **fields):
+        # Punto de control de la cancelación: cada paso y cada descarga pasan por aquí.
+        from app.services import cancellation
+
+        cancellation.check(self.task_id)
         # 状态展示属于辅助能力。Redis 短暂不可用不能中断已付费任务，也不能
         # 因异常重试而触发新的生成。这里只写白名单字段，不接收响应或下载 URL。
         try:

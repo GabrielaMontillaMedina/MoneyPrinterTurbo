@@ -344,7 +344,8 @@ class TestVoiceService(unittest.TestCase):
             vs.config,
             "app",
             dict(vs.config.app, edge_tts_timeout=0.05),
-        ):
+        ), patch.object(vs, "_EDGE_RETRY_DELAYS", (0, 0, 0, 0)):
+            # Sin esperas entre reintentos: lo que se mide es que el flujo colgado no bloquee.
             voice_file = Path(tmp_dir) / "hanging-edge-tts.mp3"
             started_at = time.monotonic()
             sub_maker = vs.azure_tts_v1(

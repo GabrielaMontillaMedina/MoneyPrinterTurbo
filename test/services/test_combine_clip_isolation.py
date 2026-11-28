@@ -40,6 +40,17 @@ def test_concurrent_combinations_own_intermediate_clips(tmp_path, monkeypatch):
         both_encoded.wait(timeout=15)
 
     monkeypatch.setattr(video, "_write_videofile_with_codec_fallback", encode)
+    # Sin transiciones los clips van por la vía rápida de FFmpeg: se espía igual.
+    real_fast = video._ffmpeg_fast_clip
+
+    def fast(source, start, duration, output, width, height):
+        with encode_lock:
+            paths.append(output)
+            ok = real_fast(source, start, duration, output, width, height)
+        both_encoded.wait(timeout=15)
+        return ok
+
+    monkeypatch.setattr(video, "_ffmpeg_fast_clip", fast)
     foreign = tmp_path / "temp-clip-1.mp4"
     shutil.copyfile(sources[0], foreign)
     sentinel = foreign.read_bytes()

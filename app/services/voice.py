@@ -1095,14 +1095,25 @@ def stream_edge_tts_chunks(
         loop.close()
 
 
+# Esperas entre reintentos de Edge TTS (5 intentos en total, ~29 s de margen ante cortes breves).
+_EDGE_RETRY_DELAYS = (2, 4, 8, 15)
+
+
 def azure_tts_v1(
     text: str, voice_name: str, voice_rate: float, voice_file: str
 ) -> Union[SubMaker, None]:
     voice_name = parse_voice_name(voice_name)
     text = text.strip()
     rate_str = convert_rate_to_percent(voice_rate)
-    for i in range(3):
+    # El servicio de Edge a veces deja de responder unos segundos ("No audio was received"):
+    # se reintenta con esperas crecientes (2, 4, 8, 15 s) en vez de rendirse a los ~9 s.
+    for i in range(len(_EDGE_RETRY_DELAYS) + 1):
         temp_path = None
+        if i:
+            from app.services import cancellation
+
+            cancellation.check()
+            time.sleep(_EDGE_RETRY_DELAYS[i - 1])
         try:
             logger.info(f"start, voice name: {voice_name}, try: {i + 1}")
 

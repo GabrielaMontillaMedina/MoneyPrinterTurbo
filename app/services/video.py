@@ -443,6 +443,9 @@ def _fallback_write_videofile(clip, output_file: str, failed_codec: str, reason:
     文件被占用、目录权限、杀软拦截等通用 IO 问题。只有 libx264 能成功写出时，
     才能判断原始失败大概率来自硬件编码器本身，避免误伤后续任务。
     """
+    from app.services import cancellation
+
+    cancellation.check()          # cortado por cancelar: no reintentar con otro codificador
     clip.write_videofile(output_file, codec=_DEFAULT_VIDEO_CODEC, **kwargs)
     _disable_runtime_video_codec(failed_codec, reason)
     return _DEFAULT_VIDEO_CODEC
@@ -723,6 +726,9 @@ def concat_video_clips_with_ffmpeg(
             # not spend a second timeout period retrying the same input.
             raise
         except Exception as exc:
+            from app.services import cancellation
+
+            cancellation.check()          # cortado por cancelar: no reintentar con otro codificador
             if effective_codec == _DEFAULT_VIDEO_CODEC:
                 raise
             result_codec = run_concat(_DEFAULT_VIDEO_CODEC)
@@ -847,6 +853,39 @@ def _open_video_clip_quietly(video_path: str, audio: bool = False) -> VideoFileC
         )
 
     return clip
+
+
+def _ffmpeg_fast_clip(source: str, start: float, duration: float, output: str, width: int, height: int) -> bool:
+    """Recorta, rellena el lienzo (cover) y codifica un clip con una sola orden de FFmpeg.
+
+    Equivale a lo que hace MoviePy sin transiciones (mismo tamaño, fps, sin audio y color BT.709), pero
+    sin pasar los fotogramas por Python. Prueba el codificador configurado y, si falla, libx264.
+    """
+    from app.services import cancellation
+
+    vf = (f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1,"
+          f"fps={fps},{_BT709_VIDEO_FILTER}")
+    codecs = [_get_effective_video_codec()]
+    if codecs[0] != _DEFAULT_VIDEO_CODEC:
+        codecs.append(_DEFAULT_VIDEO_CODEC)
+    for codec in codecs:
+        cancellation.check()
+        command = [
+            utils.get_ffmpeg_binary(), "-nostdin", "-v", "error", "-y",
+            "-ss", f"{max(0.0, start):.3f}", "-t", f"{duration:.3f}", "-i", source,
+            "-an", "-vf", vf, "-c:v", codec, "-pix_fmt", _codec_pix_fmt(codec),
+            *_codec_quality_args(codec), output,
+        ]
+        try:
+            done = subprocess.run(command, capture_output=True, text=True, timeout=600,
+                                  encoding="utf-8", errors="replace")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning(f"fast clip ffmpeg error ({codec}): {exc}")
+            continue
+        if done.returncode == 0 and os.path.isfile(output) and os.path.getsize(output) > 0:
+            return True
+        logger.warning(f"fast clip ffmpeg failed ({codec}): {(done.stderr or '').strip()[-200:]}")
+    return False
 
 
 def close_clip(clip):
@@ -1125,6 +1164,12 @@ def combine_videos(
     logger.debug(f"total subclipped items: {len(subclipped_items)}")
     
     # Add downloaded clips over and over until the duration of the audio (max_duration) has been reached
+    # Vía rápida: sin transiciones ni cambio de velocidad y en modo «rellenar», recortar y escalar cada
+    # clip lo hace FFmpeg directamente (una orden por clip) en lugar de pasar cada fotograma por MoviePy.
+    use_fast_path = (
+        fit_mode == VideoFitMode.cover and normalized_clip_speed == 1.0 and not transition_value
+    )
+
     def process_one_clip(indexed_item):
         """把一个源片段裁剪、变速、转场后写出，失败时返回 None。"""
         index, subclipped_item = indexed_item
@@ -1136,6 +1181,28 @@ def combine_videos(
                 f"processing clip {index + 1}: {subclipped_item.width}x{subclipped_item.height}, "
                 f"source: {os.path.basename(subclipped_item.source_file_path)}"
             )
+            if use_fast_path:
+                duration = min(subclipped_item.end_time - subclipped_item.start_time, max_clip_duration)
+                with tempfile.NamedTemporaryFile(
+                    dir=output_dir or ".", prefix="temp-clip-", suffix=".mp4", delete=False
+                ) as temporary_clip:
+                    clip_file = temporary_clip.name
+                if duration > 0 and _ffmpeg_fast_clip(
+                    subclipped_item.file_path, subclipped_item.start_time, duration, clip_file,
+                    video_width, video_height,
+                ):
+                    processed_clip = SubClippedVideoClip(
+                        file_path=clip_file, duration=duration, width=subclipped_item.width,
+                        height=subclipped_item.height, source_file_path=subclipped_item.source_file_path,
+                    )
+                    clip_file = None
+                    return processed_clip
+                from app.services import cancellation
+
+                cancellation.check()          # si se canceló, no seguir por la vía lenta
+                delete_files(clip_file)
+                clip_file = None
+                logger.warning(f"fast clip path failed for clip {index + 1}; using MoviePy")
             source_clip = _open_video_clip_quietly(subclipped_item.file_path)
             clip = source_clip.subclipped(
                 subclipped_item.start_time, subclipped_item.end_time
