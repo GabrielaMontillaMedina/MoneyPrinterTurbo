@@ -31,6 +31,7 @@ from app.models import const  # noqa: E402
 from app.models.schema import VideoAspect, VideoConcatMode, VideoParams  # noqa: E402
 from app.services import bgm as bgm_service  # noqa: E402
 from app.services import exporter, key_check, llm, modal_voice, render_check, shorts, voice, webui_task  # noqa: E402
+from app.services import vertical_shorts  # noqa: E402
 from app.services import state as sm  # noqa: E402
 from app.utils import utils  # noqa: E402
 
@@ -307,6 +308,7 @@ PHASE_TEXT = {
     "downloading": "Descargando clips…",
     "verifying": "Comprobando los clips descargados…",
     "rendering": "Montando y renderizando el video…",
+    "cancelling": "Cancelando… deteniendo el trabajo y borrando temporales",
 }
 FAILED_STAGE_TEXT = {"script": "el guion", "terms": "las referencias", "audio": "la voz", "subtitle": "los subtítulos",
                      "materials": "los clips", "video": "el render", "preflight": "la comprobación inicial",
@@ -332,6 +334,10 @@ def progress_card(task: dict) -> str:
         line = f"Terminado en {_clock(elapsed)}"
         if task.get("export_dir"):
             line += f" · guardado en {task['export_dir']}"
+        eta = ""
+    elif state == const.TASK_STATE_FAILED and task.get("failed_stage") == "cancelled":
+        css, title = "cancelled", "Video cancelado"
+        line = "Lo cancelaste. Los clips descargados quedan en caché para la próxima vez."
         eta = ""
     elif state == const.TASK_STATE_FAILED:
         css, title = "failed", "Algo falló"
@@ -730,6 +736,12 @@ def video_page():
             md(progress_card(task))
             if state == const.TASK_STATE_FAILED:
                 st.button("Cerrar", key="task_close", on_click=clear_task)
+            elif (task.get("generation_activity") or {}).get("phase") != "cancelling":
+                with st.popover("Cancelar video"):
+                    st.write("Se detendrá el video y se borrarán sus archivos temporales. "
+                             "Los clips descargados se guardan para la próxima vez.")
+                    st.button("Sí, cancelar", key="task_cancel", type="primary",
+                              on_click=webui_task.cancel_generation, args=(task_id,))
         logs = webui_task.get_task_logs(task_id)
         if logs:
             with st.expander("Ver registro"):
@@ -747,8 +759,380 @@ def video_page():
 # Shorts 9:16
 # ---------------------------------------------------------------------------
 
+SHORT_MODES = {"video": "Desde un video", "script": "Desde un guion", "reframe": "Reencuadrar rápido"}
+# Posiciones pensadas para Shorts: abajo del todo lo tapa la interfaz de YouTube/TikTok.
+SHORT_POSITIONS = {"center": "Centro", "safe": "Abajo · zona segura", "top": "Arriba",
+                   "bottom": "Abajo del todo (lo tapa la interfaz)"}
+SAFE_POSITION = 72.0     # % de alto para «zona segura»
+
+
+def vertical_preview(text: str, color: str, stroke: str, size: int, position: str, title: str = "") -> str:
+    """Teléfono 9:16 a escala: el video mide 1080 px de ancho y la vista previa ≈ 270 px."""
+    px = max(8, int(size * 0.25))
+    spot = {"bottom": "bottom: 5%", "top": "top: 5%", "center": "top: 50%; transform: translateY(-50%)",
+            "safe": f"top: {SAFE_POSITION:.0f}%; transform: translateY(-{SAFE_POSITION:.0f}%)"}[position]
+    shadow = ", ".join(f"{x}px {y}px 0 {stroke}" for x in (-1, 1) for y in (-1, 1))
+    sub = (f"<span class='sub' style='{spot}; color: {color}; font-size: {px}px; text-shadow: {shadow};'>"
+           f"{esc(text)}</span>") if text else ""
+    return (f"<div class='sp-preview vertical'><span class='tag'>VISTA PREVIA · 9:16</span>"
+            f"<div class='ui-top'>interfaz de Shorts</div>{sub}"
+            f"<div class='rail'><i></i><i></i><i></i></div>"
+            f"<div class='ttl'>{esc(title)}</div><div class='ui-bottom'>título · descripción</div></div>")
+
+
+def short_source_picker() -> "shorts.SourceVideo | None":
+    origin = st.segmented_control("Origen", ["Mis videos", "Subir un 16:9"], default="Mis videos",
+                                  key="sv_src_origin", label_visibility="collapsed")
+    if origin == "Subir un 16:9":
+        upload = st.file_uploader("Video 16:9", type=["mp4", "mov", "mkv", "webm"], key="sv_upload",
+                                  label_visibility="collapsed")
+        srt_upload = st.file_uploader("Subtítulos .srt del video (necesarios)", type=["srt"], key="sv_upload_srt")
+        if upload is None:
+            return None
+        folder = utils.storage_dir(os.path.join("shorts", "uploads"), create=True)
+        path = os.path.join(folder, f"{utils.md5(upload.name + str(upload.size))}.mp4")
+        if not os.path.exists(path):
+            with open(path, "wb") as fh:
+                fh.write(upload.getbuffer())
+        srt_path = None
+        if srt_upload is not None:
+            srt_path = path.replace(".mp4", ".srt")
+            with open(srt_path, "wb") as fh:
+                fh.write(srt_upload.getbuffer())
+        return shorts.SourceVideo(upload.name, path, None, srt_path, Path(upload.name).stem)
+    sources = shorts.list_task_videos()
+    if not sources:
+        md("<div class='sp-empty'>Aún no hay videos. Crea uno en <b>Video 16:9</b>.</div>")
+        return None
+    wanted = st.session_state.get("shorts_source")
+    index = next((i for i, s in enumerate(sources) if s.final_video == wanted), 0)
+    return st.selectbox("Video", sources, index=index, format_func=lambda s: s.label, key="sv_src",
+                        label_visibility="collapsed")
+
+
+def short_voice_card(script: str) -> tuple[str, str, float]:
+    with st.container(border=True, key="card_sv_voice"):
+        t_l, t_r = st.columns([3, 2], vertical_alignment="center")
+        t_l.markdown("<div class='sp-card-title'>Voz</div>", unsafe_allow_html=True)
+        listen = t_r.button("▶ Escuchar", key="sv_listen", use_container_width=True)
+        saved_lang = config.ui.get("voice_lang", DEFAULT_LANG)
+        st.session_state.setdefault("sv_lang", saved_lang if saved_lang in LANGS else DEFAULT_LANG)
+        lang = st.selectbox("Idioma", list(LANGS), format_func=LANGS.get, key="sv_lang")
+        voices = edge_voices()
+        filtered = sorted([v for v in voices if lang == "todos" or v.startswith(lang)] or voices,
+                          key=voice_sort_key)
+        cloned = [name for name, v in modal_voices().items()
+                  if lang == "todos" or v.language == lang.rstrip("-")]
+        filtered = sorted(cloned, key=lambda n: voice_label(n)) + filtered
+        preferred = PREFERRED_VOICE.get(lang, "")
+        default_voice = next((i for i, v in enumerate(filtered) if preferred and v.startswith(preferred)), 0)
+        voice_name = st.selectbox("Voz", filtered, index=default_voice, format_func=voice_label,
+                                  key=f"sv_voice_{lang}")
+        value_row("Velocidad", f"{st.session_state.get('sv_rate', 1.0):.2f}×")
+        rate = st.slider("Velocidad", 0.8, 1.4, 1.0, 0.05, key="sv_rate", label_visibility="collapsed")
+        clone = modal_voices().get(voice_name)
+        if listen and clone and clone.preview_path:
+            st.audio(clone.preview_path)
+        elif listen:
+            sample_file = os.path.join(utils.storage_dir("temp", create=True), "splicer-preview.mp3")
+            with st.spinner("Generando muestra…"):
+                if voice.tts((script or SAMPLE_TEXT.get(lang, SAMPLE_TEXT[DEFAULT_LANG]))[:220],
+                             voice_name, rate, sample_file):
+                    st.audio(sample_file)
+    return lang, voice_name, rate
+
+
+def short_music_card() -> tuple[str, str, float]:
+    with st.container(border=True, key="card_sv_music"):
+        music_files = bgm_service.list_bgm_files()
+        md("<div class='sp-card-title'>Música de fondo<span class='meta'>biblioteca local</span></div>")
+        choice = st.selectbox("Música", ["random", "none", "file"], key="sv_music", label_visibility="collapsed",
+                              format_func={"random": f"Aleatoria · {len(music_files)} pistas",
+                                           "none": "Sin música", "file": "Elegir pista"}.get)
+        bgm_file = ""
+        if choice == "file" and music_files:
+            bgm_file = st.selectbox("Pista", music_files, format_func=os.path.basename, key="sv_music_file",
+                                    label_visibility="collapsed")
+        volume = 0.0
+        if choice != "none":
+            value_row("Volumen", f"{st.session_state.get('sv_bgm_vol', 0.15) * 100:.0f}%")
+            volume = st.slider("Volumen", 0.0, 1.0, 0.15, 0.05, key="sv_bgm_vol", label_visibility="collapsed")
+    bgm_type = "" if choice == "none" else ("custom" if bgm_file else "random")
+    return bgm_type, bgm_file, volume
+
+
+def _set_plans(plans: list, origin: str, source_path: str = ""):
+    st.session_state["sv_plans"] = [vars(p).copy() for p in plans]
+    st.session_state["sv_plans_origin"] = origin
+    st.session_state["sv_plans_source"] = source_path
+    st.session_state["sv_plans_gen"] = st.session_state.get("sv_plans_gen", 0) + 1
+
+
+def _clear_batch():
+    st.session_state.pop("sv_batch", None)
+    st.query_params.pop("batch", None)
+
+
+def _cancel_batch(task_ids: list[str]):
+    for task_id in task_ids:
+        webui_task.cancel_generation(task_id)
+
+
 def shorts_page():
-    page_head("DEL 16:9 AL 9:16", "Shorts y versión vertical")
+    page_head("SHORTS · 1080×1920", "Shorts 9:16")
+    mode = st.segmented_control("Modo", list(SHORT_MODES), format_func=SHORT_MODES.get, default="video",
+                                key="sv_mode", label_visibility="collapsed") or "video"
+    if mode == "reframe":
+        md("<div class='sp-meta'>Convierte el 16:9 tal cual (recorte o fondo desenfocado), sin buscar clips "
+           "nuevos. Es rápido, pero se ve el encuadre horizontal.</div>")
+        reframe_section()
+        return
+    md("<div class='sp-meta'>" + (
+        "Elige los mejores momentos de tu video: se reutiliza la voz original de ese tramo y se buscan "
+        "<b>clips verticales nuevos</b> para cada short." if mode == "video" else
+        "Pega un guion largo: la IA lo divide en varios shorts que se entienden solos y cada uno se genera "
+        "en 9:16 con su voz, subtítulos y <b>clips verticales</b>.") + "</div>")
+
+    left, right = st.columns([3, 2], gap="large")
+    source = None
+    topic = ""
+    with left:
+        with st.container(border=True, key="card_sv_origin"):
+            if mode == "video":
+                md("<div class='sp-card-title'>Video de origen</div>")
+                source = short_source_picker()
+                if source:
+                    topic = source.topic
+                    st.video(source.final_video)
+                    if not source.srt_file:
+                        st.warning("Este video no tiene subtítulos (.srt). Sin ellos no puedo saber qué se dice "
+                                   "en cada tramo ni buscar clips para él.")
+            else:
+                md("<div class='sp-card-title'>Guion largo</div>")
+                st.session_state.setdefault("sv_topic", st.session_state.get("subject", ""))
+                topic = st.text_input("Tema", key="sv_topic", placeholder="Tema del video (ayuda a la IA)")
+                main_script = st.session_state.get("script") or load_draft().get("script", "")
+                if main_script and st.button("Usar el guion de Video 16:9", key="sv_use_script"):
+                    st.session_state["sv_script"] = main_script
+                # Streamlit borra el valor de un widget que no se dibuja: se guarda aparte al cambiar de modo.
+                st.session_state.setdefault("sv_script", st.session_state.get("sv_script_keep", ""))
+                long_script = st.text_area("Guion", key="sv_script", height=260, label_visibility="collapsed",
+                                           placeholder="Pega aquí tu guion largo. La IA sacará varios shorts de él.")
+                st.session_state["sv_script_keep"] = long_script
+                words = len(long_script.split())
+                md(f"<div class='sp-meta'>{words:,} palabras · ≈ "
+                   f"{fmt_minutes(words / WORDS_PER_MINUTE * 60)}</div>".replace(",", "."))
+
+            value_row("Número de shorts", str(st.session_state.get("sv_count", 5)))
+            count = st.slider("Número de shorts", 1, 20, 5, key="sv_count", label_visibility="collapsed")
+            lo, hi = st.session_state.get("sv_len", (30, 59))
+            value_row("Duración de cada short", f"{lo}–{hi} s")
+            min_len, max_len = st.slider("Duración", 15, 90, (30, 59), key="sv_len", label_visibility="collapsed")
+            if mode == "video":
+                use_ai = st.toggle("La IA elige los mejores momentos", value=True, key="sv_ai",
+                                   help="Si la desactivas, los cortes se reparten a lo largo del video.")
+                plan_clicked = st.button("Elegir momentos", key="sv_plan", use_container_width=True,
+                                         disabled=not (source and source.srt_file))
+                if plan_clicked:
+                    with st.spinner("Buscando los mejores momentos…"):
+                        try:
+                            _set_plans(vertical_shorts.plan_from_video(source, count, min_len, max_len, use_ai),
+                                       "video", source.final_video)
+                        except Exception as exc:
+                            st.error(f"No pude planificar los shorts: {exc}")
+            else:
+                plan_clicked = st.button("Dividir en shorts", key="sv_plan", use_container_width=True,
+                                         disabled=len(long_script.split()) < 40)
+                if plan_clicked:
+                    with st.spinner("La IA está sacando los shorts del guion…"):
+                        _set_plans(vertical_shorts.split_script(long_script, count, min_len, max_len, topic),
+                                   "script")
+
+        # Shorts planeados: se pueden revisar antes de generar.
+        plans = st.session_state.get("sv_plans") or []
+        stale = st.session_state.get("sv_plans_origin") != mode or (
+            mode == "video" and source is not None and st.session_state.get("sv_plans_source") != source.final_video)
+        if plans and not stale:
+            gen = st.session_state.get("sv_plans_gen", 0)
+            md(f"<div class='sp-section'>Shorts planeados · {len(plans)}</div>")
+            for i, plan in enumerate(plans):
+                with st.container(border=True, key=f"card_sv_plan_{gen}_{i}"):
+                    c_l, c_r = st.columns([5, 1], vertical_alignment="center")
+                    plan["title"] = c_l.text_input("Título", plan["title"], key=f"sv_t_{gen}_{i}",
+                                                   label_visibility="collapsed")
+                    plan["include"] = c_r.checkbox("Incluir", value=plan.get("include", True),
+                                                   key=f"sv_on_{gen}_{i}")
+                    if mode == "video":
+                        md(f"<div class='sp-plan-meta'>{fmt_minutes(plan['start'])} → {fmt_minutes(plan['end'])}"
+                           f" · {plan['end'] - plan['start']:.0f} s · voz original</div>")
+                        st.caption(plan["script"])
+                    else:
+                        plan["script"] = st.text_area("Guion del short", plan["script"], key=f"sv_s_{gen}_{i}",
+                                                      height=120, label_visibility="collapsed")
+                        secs = len(plan["script"].split()) / vertical_shorts.WORDS_PER_SECOND
+                        md(f"<div class='sp-plan-meta'>{len(plan['script'].split())} palabras · ≈ {secs:.0f} s</div>")
+        elif plans and stale:
+            plans = []
+
+    with right:
+        first = next((p for p in plans if p.get("include", True)), None) if plans else None
+        sample = ""
+        if first:
+            sample = next((s.strip() for s in first["script"].split(".") if s.strip()), "")
+            sample = (sample[:40] + "…") if len(sample) > 40 else sample
+        if st.session_state.get("sv_subs_on", True):
+            md(vertical_preview(sample or "Así se verán tus subtítulos",
+                                st.session_state.get("sv_sub_color", "#FFFFFF"),
+                                st.session_state.get("sv_sub_stroke", "#000000"),
+                                st.session_state.get("sv_sub_size", 64),
+                                st.session_state.get("sv_sub_position", "center"),
+                                (first or {}).get("title", "")))
+        else:
+            md(vertical_preview("", "#fff", "#000", 64, "center", (first or {}).get("title", "")))
+
+        if mode == "script":
+            lang, voice_name, voice_rate = short_voice_card(first["script"] if first else "")
+        else:
+            lang, voice_name, voice_rate = config.ui.get("voice_lang", DEFAULT_LANG), "", 1.0
+            with st.container(border=True, key="card_sv_voice_note"):
+                md("<div class='sp-card-title'>Voz</div><div class='sp-meta'>Se usa la voz original del video, "
+                   "con sus mismos subtítulos para cada tramo.</div>")
+        bgm_type, bgm_file, bgm_volume = short_music_card()
+
+        with st.expander("Estilo de subtítulos"):
+            subtitles_on = st.toggle("Mostrar subtítulos", value=True, key="sv_subs_on")
+            wanted = FONT_FOR_LANG.get(lang, DEFAULT_FONT)
+            ensure_font(wanted)
+            fonts = sorted(f for f in os.listdir(utils.font_dir()) if f.endswith((".ttf", ".ttc")))
+            default_font = wanted if wanted in fonts else DEFAULT_FONT
+            c1, c2 = st.columns(2)
+            font_name = c1.selectbox("Fuente", fonts, key=f"sv_font_{lang}", disabled=not subtitles_on,
+                                     index=fonts.index(default_font) if default_font in fonts else 0)
+            position = c2.selectbox("Posición", list(SHORT_POSITIONS), format_func=SHORT_POSITIONS.get,
+                                    key="sv_sub_position", disabled=not subtitles_on)
+            c1, c2, c3 = st.columns(3)
+            font_size = c1.number_input("Tamaño", 30, 140, 64, key="sv_sub_size", disabled=not subtitles_on)
+            text_color = c2.color_picker("Texto", "#FFFFFF", key="sv_sub_color", disabled=not subtitles_on)
+            stroke_color = c3.color_picker("Borde", "#000000", key="sv_sub_stroke", disabled=not subtitles_on)
+
+        with st.expander("Avanzado"):
+            value_row("Duración máxima por clip", f"{st.session_state.get('sv_clip_seconds', 4)} s")
+            clip_seconds = st.slider("Duración máxima por clip (s)", 2, 10, 4, key="sv_clip_seconds",
+                                     label_visibility="collapsed",
+                                     help="En Shorts conviene más ritmo: 3–5 s por clip.")
+
+        chosen = [p for p in plans if p.get("include", True) and p.get("script", "").strip()]
+        problems = missing_requirements()
+        for problem in problems:
+            st.warning(problem)
+        create = st.button(f"Generar {len(chosen)} short{'s' if len(chosen) != 1 else ''} 9:16" if chosen
+                           else "Generar shorts 9:16", type="primary", key="sv_generate",
+                           use_container_width=True, disabled=not chosen or bool(problems))
+        if not plans:
+            md("<div class='sp-meta'>Primero pulsa «" + ("Elegir momentos" if mode == "video" else "Dividir en shorts")
+               + "» para ver y revisar los shorts.</div>")
+
+    if create and chosen:
+        base = VideoParams(
+            video_subject=topic or "Shorts", video_script="", video_aspect=VideoAspect.portrait,
+            video_source=config.app.get("video_source", "pexels"),
+            video_concat_mode=VideoConcatMode.sequential, match_materials_to_script=True,
+            video_clip_duration=clip_seconds, video_count=1,
+            voice_name=voice_name or PREFERRED_VOICE.get(lang, "") or "en-US-AndrewNeural-Male",
+            voice_rate=voice_rate,
+            subtitle_enabled=subtitles_on,
+            subtitle_position="custom" if position == "safe" else position,
+            custom_position=SAFE_POSITION, font_name=font_name, font_size=int(font_size),
+            text_fore_color=text_color, stroke_color=stroke_color, stroke_width=1.5,
+            bgm_type=bgm_type, bgm_file=bgm_file, bgm_volume=bgm_volume,
+            n_threads=max(2, (os.cpu_count() or 4) // 2),
+        )
+        items = [vertical_shorts.ShortPlan(p["title"], p["script"], p.get("start"), p.get("end")) for p in chosen]
+        try:
+            batch = vertical_shorts.submit_batch(items, base, topic or "Shorts",
+                                                 source=source if mode == "video" else None)
+            st.session_state["sv_batch"] = batch["id"]
+            st.query_params["batch"] = batch["id"]
+        except Exception as exc:
+            st.error(f"No se pudieron poner en cola los shorts: {exc}")
+
+    shorts_batch_panel()
+
+
+def _short_status(item: dict) -> tuple[dict, str | None]:
+    """(tarea, video terminado o None). Si la app se reinició, mira el archivo en disco."""
+    task = sm.state.get_task(item["task_id"]) or {}
+    videos = task.get("videos") or []
+    if task.get("state") == const.TASK_STATE_COMPLETE and videos:
+        return task, videos[0]
+    final = os.path.join(utils.task_dir(item["task_id"]), "final-1.mp4")
+    if not task and os.path.isfile(final):
+        return {"state": const.TASK_STATE_COMPLETE, "progress": 100}, final
+    return task, None
+
+
+@st.fragment(run_every=3)
+def shorts_batch_panel():
+    st.session_state.setdefault("sv_batch", st.query_params.get("batch"))
+    batch_id = st.session_state.get("sv_batch")
+    batch = vertical_shorts.load_batch(batch_id) if batch_id else None
+    if not batch:
+        return
+    rows = [(item, *_short_status(item)) for item in batch["items"]]
+    total = len(rows)
+    done = sum(1 for _, _, video in rows if video)
+    failed = [item for item, task, video in rows if not video and task.get("state") == const.TASK_STATE_FAILED]
+    pending = [item["task_id"] for item, task, video in rows
+               if not video and task.get("state") != const.TASK_STATE_FAILED]
+    pct = sum(100 if video else float(task.get("progress") or 0) for _, task, video in rows) / max(total, 1)
+    finished = not pending
+    title = "Shorts listos" if finished and not failed else ("Terminado con errores" if finished else "Generando shorts")
+    css = "done" if finished and not failed else ("failed" if finished else "running")
+    line = f"{done} de {total} listos" + (f" · {len(failed)} con error" if failed else "")
+    if pending:
+        line += " · se generan de uno en uno"
+    md(f"<div class='sp-progress {css}'><div class='head'><div><div class='k'>{esc(title)}</div>"
+       f"<div class='t'>{esc(batch.get('topic') or 'Shorts')}</div></div><div class='pct'>{pct:.0f}%</div></div>"
+       f"<div class='bar'><div class='fill' style='width:{pct:.1f}%'></div></div>"
+       f"<div class='line'><span>{esc(line)}</span></div></div>")
+    b1, b2, b3, _ = st.columns([1, 1, 1, 2])
+    folder = batch.get("export_folder") or ""
+    if done and folder and os.path.isdir(folder):
+        b1.button("Abrir carpeta", key="sv_open_folder", type="primary", on_click=open_folder, args=(folder,),
+                  use_container_width=True)
+    if pending:
+        with b2.popover("Cancelar los que faltan", use_container_width=True):
+            st.write("Se detienen los shorts en cola o en marcha. Los que ya terminaron se quedan.")
+            st.button("Sí, cancelar", key="sv_cancel", type="primary", on_click=_cancel_batch, args=(pending,))
+    else:
+        b2.button("Nuevos shorts", key="sv_new", on_click=_clear_batch, use_container_width=True)
+    folder_notice()
+
+    cols = st.columns(4, gap="medium")
+    for i, (item, task, video) in enumerate(rows):
+        with cols[i % 4]:
+            with st.container(border=True, key=f"card_sv_out_{i}"):
+                if video:
+                    st.video(video)
+                else:
+                    state = task.get("state")
+                    if state == const.TASK_STATE_FAILED:
+                        cancelled = task.get("failed_stage") == "cancelled"
+                        text = "Cancelado" if cancelled else f"Error: {task.get('error', '')}"
+                    else:
+                        phase = (task.get("generation_activity") or {}).get("phase", "queued")
+                        text = PHASE_TEXT.get(phase, "Trabajando…")
+                    md(vertical_preview("", "#fff", "#000", 64, "center", item.get("title", "")))
+                    st.progress(min(1.0, float(task.get("progress") or 0) / 100), text)
+                if item.get("start") is not None and item.get("end") is not None:
+                    secs = item["end"] - item["start"]
+                else:
+                    secs = len((item.get("script") or "").split()) / vertical_shorts.WORDS_PER_SECOND
+                md(f"<div class='sp-clip-title'>{i + 1:02d} · {esc(item.get('title') or 'Short')}</div>"
+                   f"<div class='sp-clip-meta'>≈ {secs:.0f} s</div>")
+
+
+def reframe_section():
     left, right = st.columns([3, 2], gap="large")
     source = None
     with left:
@@ -854,6 +1238,7 @@ def shorts_page():
 
 def pick_for_shorts(path: str):
     st.session_state["shorts_source"] = path
+    st.session_state.pop("sv_src", None)       # que el selector salte a este video
     go("shorts")
 
 
@@ -1172,6 +1557,11 @@ def settings_page():
             if "h264_qsv" in codecs:
                 md("<div class='sp-meta'>Tu procesador tiene Intel Quick Sync: codifica en la gráfica integrada, "
                    "más rápido y dejando libre la CPU. Si fallara, se vuelve solo al procesador.</div>")
+            st.session_state.setdefault("set_clip_conc", int(config.app.get("video_clip_concurrency", 4) or 4))
+            st.select_slider("Clips preparados a la vez", options=[1, 2, 4, 6, 8], key="set_clip_conc",
+                             help="Más clips a la vez = render más rápido, pero usa más CPU y memoria. "
+                                  "4 va bien en un procesador de 8-12 hilos.",
+                             on_change=lambda: _persist({"video_clip_concurrency": st.session_state["set_clip_conc"]}))
             st.button("Medir velocidad (≈ 30 s)", key="bench", on_click=_run_benchmark,
                       disabled=webui_task.is_busy())
             if st.session_state.get("bench_msg"):

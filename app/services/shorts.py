@@ -360,6 +360,8 @@ def list_task_videos(limit: int = 30) -> list[SourceVideo]:
     dirs = sorted((d for d in dirs if os.path.isdir(d)), key=os.path.getmtime, reverse=True)
     videos = []
     for task in dirs:
+        if os.path.isfile(os.path.join(task, "short.json")):
+            continue        # es un short 9:16, no un video largo de origen
         finals = sorted(f for f in os.listdir(task) if re.fullmatch(r"final-\d+\.mp4", f))
         if not finals:
             continue

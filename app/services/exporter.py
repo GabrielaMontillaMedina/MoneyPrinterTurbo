@@ -95,6 +95,22 @@ def export_task(task_id: str, videos: list[str], subject: str = "") -> str | Non
         return None
 
 
+def export_into(folder: str, video: str, name: str) -> str | None:
+    """Exporta un video a una carpeta concreta (los shorts de un lote van juntos)."""
+    if not video or not os.path.isfile(video):
+        return None
+    try:
+        target = Path(folder)
+        _place(video, target / f"{name}.mp4")
+        srt = os.path.join(os.path.dirname(video), "subtitle.srt")
+        if os.path.isfile(srt):
+            _place(srt, target / f"{name}.srt")
+        return str(target)
+    except OSError as exc:
+        logger.warning(f"could not export {video} to {folder}: {exc}")
+        return None
+
+
 def export_shorts(topic: str, source_video: str, outputs: list[dict]) -> str | None:
     """Exporta los shorts/vertical junto al video de origen, en una subcarpeta con hora."""
     files = [o for o in outputs or [] if os.path.isfile(o.get("path", ""))]

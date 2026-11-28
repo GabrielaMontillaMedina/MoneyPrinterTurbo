@@ -135,6 +135,8 @@ class VideoParams(BaseModel):
     custom_audio_file: Optional[str] = (
         None  # Custom audio file path, will ignore TTS and can still use Whisper subtitles
     )
+    # .srt ya sincronizado con custom_audio_file (debe estar en la carpeta de la tarea).
+    custom_subtitle_file: Optional[str] = None
     video_language: Optional[str] = ""  # auto detect
 
     voice_name: Optional[str] = ""

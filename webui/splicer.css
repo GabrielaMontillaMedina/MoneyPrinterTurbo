@@ -143,6 +143,21 @@ header[data-testid="stHeader"], [data-testid="stToolbar"], [data-testid="stDecor
 .sp-preview .tag { position: absolute; top: 12px; left: 12px; font-family: var(--mono); font-size: 11px;
   color: #BDBDB6; letter-spacing: 0.04em; }
 .sp-preview .sub { position: absolute; left: 6%; right: 6%; text-align: center; font-weight: 700; line-height: 1.25; }
+/* Vista previa 9:16: un «teléfono» con zonas que tapa la interfaz de Shorts */
+.sp-preview.vertical { aspect-ratio: 9 / 16; width: min(100%, 270px); margin: 0 auto; border-radius: 18px; }
+.sp-preview.vertical .sub { left: 7%; right: 7%; }
+.sp-preview.vertical .ui-top, .sp-preview.vertical .ui-bottom { position: absolute; left: 0; right: 0;
+  background: rgba(0,0,0,0.28); color: #BDBDB6; font-family: var(--mono); font-size: 9px; letter-spacing: 0.04em;
+  display: flex; align-items: center; justify-content: center; }
+.sp-preview.vertical .ui-top { top: 0; height: 7%; }
+.sp-preview.vertical .ui-bottom { bottom: 0; height: 16%; }
+.sp-preview.vertical .rail { position: absolute; right: 3%; bottom: 20%; display: flex; flex-direction: column;
+  gap: 10px; }
+.sp-preview.vertical .rail i { display: block; width: 18px; height: 18px; border-radius: 50%;
+  background: rgba(255,255,255,0.22); }
+.sp-preview.vertical .ttl { position: absolute; left: 6%; right: 18%; bottom: 9%; color: #fff; font-size: 10px;
+  font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sp-plan-meta { font-family: var(--mono); font-size: 11px; color: var(--muted, #8A8A82); }
 
 /* ---- Tarjeta de progreso -------------------------------------------------- */
 .sp-progress { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 20px 22px;
@@ -164,6 +179,8 @@ header[data-testid="stHeader"], [data-testid="stToolbar"], [data-testid="stDecor
   font-size: 14px; color: var(--ink); }
 .sp-progress .time { font-family: var(--mono); font-size: 12px; color: var(--ink-2); }
 .sp-progress .sp-pipeline { margin-top: 2px; }
+.sp-progress.cancelled .fill { animation: none; background-image: none; background: var(--ink-3); }
+.sp-progress.cancelled .k { color: var(--ink-2); }
 @keyframes sp-stripes { from { background-position: 0 0; } to { background-position: 24px 0; } }
 @keyframes sp-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 .sp-pipeline .active .n::before { content: "● "; animation: sp-pulse 1.2s ease-in-out infinite; }

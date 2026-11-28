@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import shutil
 import tempfile
 import time
 from os import path
@@ -139,6 +140,10 @@ def _stage_progress_reporter(task_id: str, stage_start: float, stage_end: float)
     """
 
     def report(fraction) -> None:
+        # Punto de control de la cancelación: se llama por cada clip descargado y procesado.
+        from app.services import cancellation
+
+        cancellation.check(task_id)
         try:
             fraction = max(0.0, min(1.0, float(fraction)))
         except (TypeError, ValueError):
@@ -445,6 +450,21 @@ def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
         return ""
 
     final_subtitle_path = path.join(utils.task_dir(task_id), "subtitle.srt")
+
+    # Shorts sacados de un video: el .srt del tramo ya viene sincronizado con su audio.
+    custom_subtitle = (getattr(params, "custom_subtitle_file", None) or "").strip()
+    if custom_subtitle:
+        try:
+            resolved = file_security.resolve_path_within_directory(utils.task_dir(task_id), custom_subtitle)
+        except ValueError as exc:
+            logger.warning(f"custom subtitle ignored: {exc}")
+            resolved = ""
+        if resolved and subtitle.file_to_subtitles(resolved):
+            if path.realpath(resolved) != path.realpath(final_subtitle_path):
+                shutil.copyfile(resolved, final_subtitle_path)
+            logger.info(f"using custom subtitle file: {resolved}")
+            return final_subtitle_path
+
     subtitle_provider = config.app.get("subtitle_provider", "edge").strip().lower()
     logger.info(f"\n\n## generating subtitle, provider: {subtitle_provider}")
 
