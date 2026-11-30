@@ -13,7 +13,8 @@ from app.utils import utils
 
 CODEC_LABELS = {
     "libx264": "Procesador (compatible)",
-    "h264_qsv": "Intel Quick Sync (gráfica integrada Intel)",
+    "h264_qsv": "Intel Quick Sync H.264 (gráfica integrada Intel)",
+    "hevc_qsv": "Intel Quick Sync HEVC (misma calidad, ~33 % menos peso)",
     "h264_nvenc": "NVIDIA NVENC (tarjeta NVIDIA)",
     "h264_amf": "AMD AMF (gráfica AMD)",
 }
