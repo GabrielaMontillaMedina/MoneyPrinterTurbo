@@ -469,7 +469,7 @@ def nav_panel():
                 gkey = key_check.groq_key()
                 gres = next((r for r, _ in (cached_groq_check(k) for k in key_check.groq_keys()) if r.ok),
                             cached_groq_check(gkey)[0] if gkey else None)
-                gmodel = config.app.get("groq_model_name") or "llama-3.3-70b-versatile"
+                gmodel = config.app.get("groq_model_name") or "openai/gpt-oss-120b"
                 groq_row = (("ok", f"Groq · {gmodel}", "en uso") if gres and gres.ok else
                             ("off", "Groq · clave no válida" if gkey else "Groq · sin clave", "en uso"))
                 ai_rows = [groq_row, (ollama[0], f"Ollama · {ollama[1]}", "respaldo")]
@@ -1446,12 +1446,12 @@ def settings_page():
                         md(f"<div class='sp-meta'><span class='sp-dot {'ok' if res.ok else 'off'}'></span>"
                            f"{esc(label + ' · ' + res.message + origin)}</div>")
                 if gmodels:
-                    wanted = config.app.get("groq_model_name") or "llama-3.3-70b-versatile"
+                    wanted = config.app.get("groq_model_name") or "openai/gpt-oss-120b"
                     st.session_state.setdefault("set_groq_model", wanted if wanted in gmodels else gmodels[0])
                     if st.session_state["set_groq_model"] not in gmodels:
                         st.session_state["set_groq_model"] = gmodels[0]
                     st.selectbox("Modelo", gmodels, key="set_groq_model",
-                                 help="llama-3.3-70b-versatile: mejor calidad · llama-3.1-8b-instant: el más rápido",
+                                 help="openai/gpt-oss-120b: mejor calidad · openai/gpt-oss-20b: el más rápido",
                                  on_change=lambda: _persist({"groq_model_name": st.session_state["set_groq_model"]}))
                 md("<div class='sp-meta'>Si Groq falla o llega a su límite gratuito, se usa Ollama automáticamente.</div>")
 
@@ -1554,7 +1554,7 @@ def settings_page():
             st.session_state.setdefault("set_codec", current_codec if current_codec in codecs else "libx264")
             st.radio("Codificador", codecs, key="set_codec", format_func=render_check.CODEC_LABELS.get,
                      on_change=lambda: _persist({"video_codec": st.session_state["set_codec"]}))
-            if "h264_qsv" in codecs:
+            if "h264_qsv" in codecs or "hevc_qsv" in codecs:
                 md("<div class='sp-meta'>Tu procesador tiene Intel Quick Sync: codifica en la gráfica integrada, "
                    "más rápido y dejando libre la CPU. Si fallara, se vuelve solo al procesador.</div>")
             st.session_state.setdefault("set_clip_conc", int(config.app.get("video_clip_concurrency", 4) or 4))

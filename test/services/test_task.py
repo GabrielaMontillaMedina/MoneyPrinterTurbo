@@ -318,7 +318,7 @@ class TestTaskService(unittest.TestCase):
         )
 
         with patch.object(
-            tm.llm, "generate_terms", return_value=["city", "train"]
+            tm.llm, "generate_terms_resilient", return_value=["city", "train"]
         ) as generate:
             result = tm.generate_terms("task-id", params, "先城市，再地铁")
 
