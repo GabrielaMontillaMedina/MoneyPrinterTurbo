@@ -48,7 +48,7 @@ LOGO_SVG = ("<svg class='sp-logo' width='26' height='26' viewBox='0 0 64 64' ari
 WORDS_PER_MINUTE = 150  # ritmo medio de narración en español con Edge TTS
 FREE_SOURCES = {"pexels": "Pexels", "pixabay": "Pixabay", "coverr": "Coverr"}
 # Opciones del selector: los tres bancos o «Todas» (busca en los que tengan clave y mezcla).
-SOURCE_CHOICES = {"mix": "Todas (más variedad)", **FREE_SOURCES}
+SOURCE_CHOICES = {"mix": "Todas (más variedad)", **FREE_SOURCES, "art": "Arte (museos)"}
 SECTIONS = [("video", "Video 16:9"), ("shorts", "Shorts 9:16"),
             ("library", "Biblioteca"), ("settings", "Ajustes")]
 # Fases que publica el motor (generation_progress) → pasos de la barra de proceso.
@@ -252,7 +252,9 @@ def missing_requirements() -> list[str]:
     elif not config.app.get("ollama_model_name"):
         problems.append("Elige un modelo de Ollama en **Ajustes**.")
     source = config.app.get("video_source", "pexels")
-    if source == "mix":
+    if source == "art":
+        pass                     # Met y Art Institute of Chicago no piden clave
+    elif source == "mix":
         if not any(source_keys(s) for s in FREE_SOURCES):
             problems.append("Añade al menos una clave gratuita de Pexels, Pixabay o Coverr en **Ajustes**.")
     elif source not in FREE_SOURCES:
@@ -1559,7 +1561,9 @@ def settings_page():
             st.radio("Fuente de clips para tus videos", list(SOURCE_CHOICES), horizontal=True, key="set_source",
                      format_func=SOURCE_CHOICES.get,
                      help="«Todas» busca a la vez en Pexels, Pixabay y Coverr (los que tengan clave) "
-                          "y evita repetir clips de tus videos anteriores.",
+                          "y evita repetir clips de tus videos anteriores. «Arte» usa solo obras de "
+                          "dominio público del Met, el Art Institute of Chicago y el Smithsonian, "
+                          "con zoom lento.",
                      on_change=lambda: _persist({"video_source": st.session_state["set_source"]}))
             st.session_state.setdefault("set_nasa", bool(config.app.get("nasa_images", True)))
             st.toggle("Incluir imágenes de la NASA", key="set_nasa",

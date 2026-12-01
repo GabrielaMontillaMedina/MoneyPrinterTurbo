@@ -34,7 +34,7 @@ _TASK_FAILURE_STATE_WRITE_ATTEMPTS = 3
 _TASK_FAILURE_STATE_RETRY_DELAY_SECONDS = 0.1
 
 
-_SUPPORTED_VIDEO_SOURCES = frozenset({"pexels", "pixabay", "coverr", "mix", "local"})
+_SUPPORTED_VIDEO_SOURCES = frozenset({"pexels", "pixabay", "coverr", "mix", "art", "local"})
 
 
 def is_task_busy(task: dict | None) -> bool:
@@ -617,7 +617,7 @@ def generate_final_videos(
             warnings=warnings,
         )
     allocate_batch_materials = params.video_count > 1 and params.video_source in {
-        "pexels", "pixabay", "coverr", "mix", "local"
+        "pexels", "pixabay", "coverr", "mix", "art", "local"
     }
     source_usage = {}
     material_selections = []

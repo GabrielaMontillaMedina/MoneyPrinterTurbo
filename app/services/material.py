@@ -817,8 +817,8 @@ def save_video(
         save_dir = utils.storage_dir("cache_videos")
 
     os.makedirs(save_dir, exist_ok=True)
-    if _is_nasa_image_url(video_url):
-        return _save_nasa_image_clip(video_url, save_dir)
+    if _is_still_image_url(video_url):
+        return _save_still_image_clip(video_url, save_dir)
 
     # Query parameters can identify the asset itself (for example,
     # /download?file_id=123). Dropping the query makes unrelated paid videos
@@ -1365,9 +1365,8 @@ def search_videos_nasa(
         item = MaterialInfo()
         item.provider = "nasa"
         # El fragmento lleva la duración del clip; no se envía en la petición HTTP.
-        out_w, out_h = aspect.to_resolution()
-        item.url = (f"{_NASA_ASSET_PREFIX}{quote(nasa_id)}/{quote(nasa_id)}~orig.jpg"
-                    f"#clip={duration}&size={out_w}x{out_h}")
+        item.url = _still_url(f"{_NASA_ASSET_PREFIX}{quote(nasa_id)}/{quote(nasa_id)}~orig.jpg",
+                              duration, aspect, "nasa", nasa_id)
         item.duration = duration
         item.source_info = {
             "provider": "nasa",
@@ -1381,12 +1380,34 @@ def search_videos_nasa(
     return items
 
 
-def _is_nasa_image_url(url: str) -> bool:
-    return isinstance(url, str) and url.startswith(_NASA_ASSET_PREFIX)
+def _still_url(image_url: str, duration: int, aspect: VideoAspect, provider: str, asset_id: str) -> str:
+    """URL de una imagen fija con lo necesario para convertirla en clip.
+
+    El fragmento (#...) no se envía en la petición HTTP: solo lo lee _save_still_image_clip.
+    """
+    out_w, out_h = VideoAspect(aspect).to_resolution()
+    return f"{image_url}#clip={duration}&size={out_w}x{out_h}&still={quote(provider)}:{quote(str(asset_id), safe='')}"
 
 
-def _save_nasa_image_clip(image_url: str, save_dir: str) -> str:
-    """Descarga una imagen de la NASA (orig; si falla, large) y la convierte en clip con zoom lento."""
+def _is_still_image_url(url: str) -> bool:
+    return isinstance(url, str) and "still=" in url.partition("#")[2]
+
+
+def _still_fallback_url(url: str) -> str | None:
+    """Versión más ligera de la imagen por si la original falla o es demasiado grande."""
+    if "~orig.jpg" in url:                                    # NASA
+        return url.replace("~orig.jpg", "~large.jpg")
+    if "images.metmuseum.org" in url and "/original/" in url:  # Met
+        return url.replace("/original/", "/web-large/")
+    if "ids.si.edu/ids/download" in url and url.endswith(".jpg"):  # Smithsonian
+        return url[: -len(".jpg")] + "_screen"
+    if "/iiif/2/" in url and "/full/1686,/" in url:          # Art Institute of Chicago
+        return url.replace("/full/1686,/", "/full/843,/")
+    return None
+
+
+def _save_still_image_clip(image_url: str, save_dir: str) -> str:
+    """Descarga una imagen fija (NASA, museos) y la convierte en clip con zoom lento."""
     import subprocess
     from urllib.parse import parse_qs
 
@@ -1399,25 +1420,26 @@ def _save_nasa_image_clip(image_url: str, save_dir: str) -> str:
         out_w, out_h = (int(v) for v in options.get("size", ["1920x1080"])[0].split("x"))
     except ValueError:
         duration, out_w, out_h = _NASA_MIN_CLIP_SECONDS, 1920, 1080
-    nasa_id = url.rsplit("/", 1)[-1].split("~", 1)[0]
-    safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", nasa_id)[:120]
-    clip_path = os.path.join(save_dir, f"nasa-{safe_id}-{duration}s-{out_w}x{out_h}.mp4")
+    still = options.get("still", ["img:" + utils.md5(url)])[0]
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", still.replace(":", "-"))[:120]
+    clip_path = os.path.join(save_dir, f"{safe_id}-{duration}s-{out_w}x{out_h}.mp4")
     if os.path.isfile(clip_path) and os.path.getsize(clip_path) > 0:
         return clip_path
 
-    image_path = os.path.join(save_dir, f"nasa-{safe_id}.jpg")
+    image_path = os.path.join(save_dir, f"{safe_id}.jpg")
     if not (os.path.isfile(image_path) and os.path.getsize(image_path) > 0):
         last_error = None
-        for candidate in (url, url.replace("~orig.jpg", "~large.jpg")):
+        for candidate in [u for u in (url, _still_fallback_url(url)) if u]:
             try:
                 with trace_http_call("GET", requests.get, candidate, proxies=config.proxy,
-                                     verify=_get_tls_verify(), timeout=(30, 120), stream=True) as response:
+                                     headers=_STILL_HEADERS, verify=_get_tls_verify(),
+                                     timeout=(30, 120), stream=True) as response:
                     response.raise_for_status()
                     buffer = bytearray()
                     for chunk in response.iter_content(chunk_size=1024 * 1024):
                         buffer.extend(chunk)
                         if len(buffer) > _NASA_MAX_IMAGE_BYTES:
-                            raise ValueError("nasa image exceeds 80 MB")
+                            raise ValueError("image exceeds 80 MB")
                 Image.MAX_IMAGE_PIXELS = 400_000_000
                 with Image.open(io.BytesIO(bytes(buffer))) as img:
                     img = img.convert("RGB")
@@ -1430,7 +1452,7 @@ def _save_nasa_image_clip(image_url: str, save_dir: str) -> str:
             except Exception as exc:  # orig muy grande, TIFF raro, etc.: se prueba la versión large
                 last_error = exc
         else:
-            raise RuntimeError(f"nasa image download failed: {last_error}")
+            raise RuntimeError(f"still image download failed: {last_error}")
 
     # Zoom lento (Ken Burns) con zoompan sobre la foto al doble de tamaño: suave, sin saltos de
     # píxel, y ~5 s por imagen (el zoom de MoviePy fotograma a fotograma tardaba ~2 min).
@@ -1450,7 +1472,7 @@ def _save_nasa_image_clip(image_url: str, save_dir: str) -> str:
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
         )
         if done.returncode != 0 or os.path.getsize(temp_clip) == 0:
-            raise RuntimeError(f"nasa zoom clip failed: {(done.stderr or '').strip()[-200:]}")
+            raise RuntimeError(f"zoom clip failed: {(done.stderr or '').strip()[-200:]}")
         os.replace(temp_clip, clip_path)
         temp_clip = ""
     finally:
@@ -1459,13 +1481,170 @@ def _save_nasa_image_clip(image_url: str, save_dir: str) -> str:
     return clip_path
 
 
+
+# ---------------------------------------------------------------------------
+# Museos de arte con colecciones de dominio público / CC0 (uso comercial libre):
+# The Met, Art Institute of Chicago y Smithsonian (este con clave de api.data.gov).
+# Las obras se convierten en clips con zoom lento igual que las imágenes de la NASA.
+# ---------------------------------------------------------------------------
+
+_STILL_HEADERS = {"User-Agent": "Splicer/1.0 (video narration app)", "AIC-User-Agent": "Splicer/1.0"}
+_STILL_MIN_CLIP_SECONDS = 8
+# Museos de arte del Smithsonian (sin especímenes de historia natural ni archivos).
+_SMITHSONIAN_ART_UNITS = "(SAAM OR NPG OR HMSG OR FSG OR CHNDM OR NMAfA)"
+
+
+def _fits_aspect(width: Any, height: Any, aspect: VideoAspect) -> bool:
+    """Retratos fuera de un video horizontal y paisajes fuera de uno vertical: el recorte los destrozaría."""
+    try:
+        ratio = float(width) / float(height)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return aspect == VideoAspect.square
+    if aspect == VideoAspect.landscape:
+        return ratio >= 1.1
+    if aspect == VideoAspect.portrait:
+        return ratio <= 1.0
+    return True
+
+
+def _still_item(provider, asset_id, image_url, duration, aspect, search_term, page, creator, width, height):
+    item = MaterialInfo()
+    item.provider = provider
+    item.url = _still_url(image_url, duration, aspect, provider, asset_id)
+    item.duration = duration
+    item.source_info = {
+        "provider": provider,
+        "search_term": search_term,
+        "asset_id": str(asset_id),
+        "source_page": _safe_public_url(page),
+        "creator": {"name": str(creator)[:80]} if creator else None,
+        "rendition": {"id": "image", "width": width, "height": height},
+    }
+    return item
+
+
+def _get_json(url: str, **params):
+    r = trace_http_call("GET", requests.get, f"{url}?{urlencode(params)}" if params else url,
+                        headers=_STILL_HEADERS, proxies=config.proxy, verify=_get_tls_verify(),
+                        timeout=(30, 60))
+    r.raise_for_status()
+    return r.json()
+
+
+def search_videos_artic(search_term: str, minimum_duration: int,
+                        video_aspect: VideoAspect = VideoAspect.portrait) -> List[MaterialInfo]:
+    aspect = VideoAspect(video_aspect)
+    duration = max(_STILL_MIN_CLIP_SECONDS, int(minimum_duration or 0))
+    logger.info(f"searching artworks on art institute of chicago: term={search_term!r}")
+    try:
+        data = _get_json("https://api.artic.edu/api/v1/artworks/search", q=search_term, limit=100,
+                         fields="id,title,image_id,artist_title,is_public_domain,thumbnail",
+                         **{"query[term][is_public_domain]": "true"})
+    except Exception as exc:
+        logger.error(f"art institute of chicago search failed: {type(exc).__name__}: {exc}")
+        return []
+    items = []
+    for art in data.get("data") or []:
+        image_id, thumb = art.get("image_id"), art.get("thumbnail") or {}
+        if not art.get("is_public_domain") or not image_id:
+            continue
+        if not _fits_aspect(thumb.get("width"), thumb.get("height"), aspect):
+            continue
+        items.append(_still_item(
+            "artic", art.get("id"), f"https://www.artic.edu/iiif/2/{image_id}/full/1686,/0/default.jpg",
+            duration, aspect, search_term, f"https://www.artic.edu/artworks/{art.get('id')}",
+            art.get("artist_title"), thumb.get("width"), thumb.get("height")))
+    return items
+
+
+def _met_ratio(obj: dict):
+    """Proporción de la obra según sus medidas (la API no da el tamaño de la imagen)."""
+    for measure in obj.get("measurements") or []:
+        sizes = (measure or {}).get("elementMeasurements") or {}
+        if sizes.get("Width") and sizes.get("Height"):
+            return sizes["Width"], sizes["Height"]
+    return None, None
+
+
+def search_videos_met(search_term: str, minimum_duration: int,
+                      video_aspect: VideoAspect = VideoAspect.portrait) -> List[MaterialInfo]:
+    aspect = VideoAspect(video_aspect)
+    duration = max(_STILL_MIN_CLIP_SECONDS, int(minimum_duration or 0))
+    # La búsqueda está en v1.1 (la de v1 se retiró en 2026-10); las fichas de obra siguen en v1.
+    base = "https://collectionapi.metmuseum.org/public/collection"
+    logger.info(f"searching artworks on the met: term={search_term!r}")
+    try:
+        ids = (_get_json(f"{base}/v1.1/search", q=search_term, hasImages="true", limit=30)
+               .get("objectIDs") or [])[:30]
+    except Exception as exc:
+        logger.error(f"the met search failed: {type(exc).__name__}: {exc}")
+        return []
+
+    def fetch(object_id):
+        try:
+            return _get_json(f"{base}/v1/objects/{int(object_id)}")
+        except Exception:
+            return None
+
+    # Pocas a la vez: su protección (Imperva) bloquea la conexión un rato si se le pide demasiado rápido.
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="met-object") as pool:
+        objects = list(pool.map(fetch, ids))
+    items = []
+    for obj in objects:
+        if not obj or not obj.get("isPublicDomain") or not obj.get("primaryImage"):
+            continue
+        width, height = _met_ratio(obj)
+        if width is not None and not _fits_aspect(width, height, aspect):
+            continue
+        items.append(_still_item(
+            "met", obj.get("objectID"), obj["primaryImage"], duration, aspect, search_term,
+            obj.get("objectURL"), obj.get("artistDisplayName"), width, height))
+    return items
+
+
+def search_videos_smithsonian(search_term: str, minimum_duration: int,
+                              video_aspect: VideoAspect = VideoAspect.portrait) -> List[MaterialInfo]:
+    api_key = str(config.app.get("smithsonian_api_key", "") or "").strip()
+    if not api_key:
+        return []
+    aspect = VideoAspect(video_aspect)
+    duration = max(_STILL_MIN_CLIP_SECONDS, int(minimum_duration or 0))
+    logger.info(f"searching artworks on smithsonian: term={search_term!r}")
+    try:
+        data = _get_json("https://api.si.edu/openaccess/api/v1.0/search", rows=100, api_key=api_key,
+                         q=f"{search_term} AND online_media_type:Images AND unit_code:{_SMITHSONIAN_ART_UNITS}")
+    except Exception as exc:
+        logger.error(f"smithsonian search failed: {type(exc).__name__}: "
+                     f"{_redact_request_error(exc, api_key)}")
+        return []
+    items = []
+    for row in (data.get("response") or {}).get("rows") or []:
+        content = row.get("content") or {}
+        info = content.get("descriptiveNonRepeating") or {}
+        for media in (info.get("online_media") or {}).get("media") or []:
+            if (media.get("usage") or {}).get("access") != "CC0" or media.get("type") != "Images":
+                continue
+            jpg = next((r for r in media.get("resources") or [] if r.get("label") == "High-resolution JPEG"), None)
+            if not jpg or not jpg.get("url") or not _fits_aspect(jpg.get("width"), jpg.get("height"), aspect):
+                continue
+            creator = next((n.get("content") for n in (content.get("freetext") or {}).get("name") or []), "")
+            items.append(_still_item(
+                "smithsonian", media.get("idsId") or row.get("id"), jpg["url"], duration, aspect,
+                search_term, info.get("record_link"), creator, jpg.get("width"), jpg.get("height")))
+            break  # una imagen por obra
+    return items
+
 MIX_SOURCE = "mix"
+ART_SOURCE = "art"
 # Por nombre y no por referencia: así se resuelve en cada llamada (y los tests pueden sustituirlas).
 _REMOTE_SEARCHERS = {
     "pexels": "search_videos_pexels",
     "pixabay": "search_videos_pixabay",
     "coverr": "search_videos_coverr",
     "nasa": "search_videos_nasa",
+    "met": "search_videos_met",
+    "artic": "search_videos_artic",
+    "smithsonian": "search_videos_smithsonian",
 }
 
 
@@ -1477,6 +1656,9 @@ def _providers_for_source(source: str) -> list[str]:
         with_keys = [p for p in ("pexels", "pixabay", "coverr") if config.app.get(f"{p}_api_keys")]
         # La NASA no pide clave: entra en «Todas» si está activada (útil en videos del espacio).
         return (with_keys or ["pexels"]) + (["nasa"] if nasa_images_enabled() else [])
+    if source == ART_SOURCE:
+        # Solo obras de museo: un video de arte sin clips de stock entre medias.
+        return ["met", "artic"] + (["smithsonian"] if config.app.get("smithsonian_api_key") else [])
     return ["pexels"]
 
 
