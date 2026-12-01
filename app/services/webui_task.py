@@ -103,7 +103,7 @@ def cancel_generation(task_id: str) -> None:
     task = sm.state.get_task(task_id) or {}
     activity = dict(task.get("generation_activity") or {})
     activity.update(phase="cancelling", updated_at=time.time())
-    sm.state.update_task(task_id, generation_activity=activity)
+    sm.state.patch_task(task_id, generation_activity=activity)
     # Las codificaciones largas de ffmpeg no pasan por puntos de control: se detienen aparte.
     threading.Thread(target=cancellation.kill_ffmpeg_children, name="cancel-ffmpeg", daemon=True).start()
 
@@ -172,7 +172,7 @@ def _terms_by_chunk(task_id: str, params: VideoParams) -> list[str]:
             _publish(task_id, "terms", 1 + 4 * done / total, f"tramo {done} de {len(chunks)}")
     terms = [t for group in results for t in group]          # mantiene el orden del guion
     unique = list(dict.fromkeys(t.strip() for t in terms if t and t.strip()))
-    sm.state.update_task(task_id, chunk_terms=unique)
+    sm.state.patch_task(task_id, chunk_terms=unique)
     return unique
 
 
@@ -204,7 +204,7 @@ def _run_generation(
         if cancellation.is_cancelled(task_id):          # cancelado mientras esperaba en la cola
             return _finish_cancelled(task_id)
         with config.runtime_config_lock():
-            sm.state.update_task(task_id, generation_started_at=time.time())
+            sm.state.patch_task(task_id, generation_started_at=time.time())
             if chunked_terms and (params.video_script or "").strip() and not params.video_terms:
                 params.video_terms = _terms_by_chunk(task_id, params) or None
             result = tm.start(task_id=task_id, params=params, voice_preview=voice_preview)
@@ -219,7 +219,7 @@ def _run_generation(
             else:
                 export_dir = exporter.export_task(task_id, result["videos"], params.video_subject)
             if export_dir:
-                sm.state.update_task(task_id, export_dir=export_dir)
+                sm.state.patch_task(task_id, export_dir=export_dir)
                 result["export_dir"] = export_dir
         return result
     except cancellation.TaskCancelled:

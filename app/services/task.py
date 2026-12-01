@@ -707,6 +707,9 @@ def generate_final_videos(
             subtitle_path=subtitle_path,
             output_file=final_video_path,
             params=params,
+            progress_callback=_stage_progress_reporter(
+                task_id, _progress, _progress + 50 / params.video_count / 2
+            ),
         )
 
         final_video_paths.append(final_video_path)

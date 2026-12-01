@@ -52,6 +52,7 @@ class RenderBackend(Protocol):
         output_file: str,
         params: VideoParams,
         bgm_file_override: str | None = None,
+        progress_callback: Callable[[float], None] | None = None,
     ) -> bool: ...
 
 

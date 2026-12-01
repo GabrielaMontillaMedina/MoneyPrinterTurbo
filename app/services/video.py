@@ -17,6 +17,7 @@ from functools import lru_cache
 from typing import Callable, List
 from loguru import logger
 import numpy as np
+import proglog
 from moviepy import (
     AudioFileClip,
     CompositeAudioClip,
@@ -453,6 +454,33 @@ def _fallback_write_videofile(clip, output_file: str, failed_codec: str, reason:
     clip.write_videofile(output_file, codec=_DEFAULT_VIDEO_CODEC, **kwargs)
     _disable_runtime_video_codec(failed_codec, reason)
     return _DEFAULT_VIDEO_CODEC
+
+
+class _FrameProgressLogger(proglog.ProgressBarLogger):
+    """Pasa el avance de fotogramas de MoviePy (0..1) a un callback.
+
+    Sin esto el render final, el paso más largo, deja la barra quieta durante
+    minutos. Solo avisa cada 0,5 % o cada 2 s para no saturar el estado.
+    """
+
+    def __init__(self, callback: Callable[[float], None]):
+        super().__init__()
+        self._callback = callback
+        self._last_fraction = -1.0
+        self._last_time = 0.0
+
+    def bars_callback(self, bar, attr, value, old_value=None):
+        if bar != "frame_index" or attr != "index":
+            return
+        total = self.bars.get(bar, {}).get("total") or 0
+        if total <= 0:
+            return
+        fraction = min(1.0, max(0.0, value / total))
+        now = time.monotonic()
+        if fraction < 1.0 and fraction - self._last_fraction < 0.005 and now - self._last_time < 2:
+            return
+        self._last_fraction, self._last_time = fraction, now
+        self._callback(fraction)
 
 
 def _write_videofile_with_codec_fallback(
@@ -1699,6 +1727,7 @@ def generate_video(
     output_file: str,
     params: VideoParams,
     bgm_file_override: str | None = None,
+    progress_callback: Callable[[float], None] | None = None,
 ) -> bool:
     """
     合成最终视频，并返回本次背景音乐处理是否成功。
@@ -2062,7 +2091,7 @@ def generate_video(
                 audio_bitrate=audio_bitrate,
                 temp_audiofile_path=_get_temp_audio_dir(output_dir),
                 threads=params.n_threads or 2,
-                logger=None,
+                logger=_FrameProgressLogger(progress_callback) if progress_callback else None,
                 fps=fps,
             )
         return bgm_mix_succeeded
