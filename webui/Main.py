@@ -244,6 +244,34 @@ def source_keys(source: str) -> list[str]:
     return [k for k in config.app.get(f"{source}_api_keys", []) if k]
 
 
+def clip_source_controls(prefix: str):
+    """Fuente de clips e interruptor de la NASA a mano, en la página del video (lo mismo que en Ajustes)."""
+    source = config.app.get("video_source", "pexels")
+    source = source if source in SOURCE_CHOICES else "pexels"
+    nasa_on = bool(config.app.get("nasa_images", True))
+    st.session_state.setdefault(f"{prefix}_source", source)
+    st.session_state.setdefault(f"{prefix}_nasa", nasa_on)
+
+    def save_source():
+        value = st.session_state[f"{prefix}_source"]
+        _persist({"video_source": value})
+        st.session_state["set_source"] = value
+
+    def save_nasa():
+        value = st.session_state[f"{prefix}_nasa"]
+        _persist({"nasa_images": value})
+        st.session_state["set_nasa"] = value
+
+    c1, c2 = st.columns([3, 2], vertical_alignment="center")
+    c1.selectbox("Clips de", list(SOURCE_CHOICES), format_func=SOURCE_CHOICES.get, key=f"{prefix}_source",
+                 on_change=save_source,
+                 help="Todas: Pexels + Pixabay + Coverr (y la NASA si está activada). "
+                      "Arte: solo obras de museos.")
+    c2.toggle("Imágenes de la NASA", key=f"{prefix}_nasa", on_change=save_nasa,
+              disabled=st.session_state[f"{prefix}_source"] != "mix",
+              help="Fotos reales del espacio con zoom lento. Apágalo en videos de animales u otros temas.")
+
+
 def missing_requirements() -> list[str]:
     problems = []
     if config.app.get("llm_provider") == "groq":
@@ -499,6 +527,16 @@ def nav_panel():
                     clip_rows.append(("ok", f"{name} · válida", tag))
                 else:
                     clip_rows.append(("off", f"{name} · no válida", tag))
+            # Bancos sin clave: la NASA (dentro de «Todas», con su interruptor) y los museos («Arte»).
+            if active == "mix":
+                nasa_on = bool(config.app.get("nasa_images", True))
+                clip_rows.append(("ok" if nasa_on else "off", "NASA · imágenes",
+                                  "en uso" if nasa_on else "apagada"))
+            elif active == "art":
+                clip_rows += [("ok", "Met · obras", "en uso"), ("ok", "Art Institute Chicago", "en uso"),
+                              ("ok" if config.app.get("smithsonian_api_key") else "off",
+                               "Smithsonian" if config.app.get("smithsonian_api_key") else "Smithsonian · sin clave",
+                               "en uso" if config.app.get("smithsonian_api_key") else "")]
 
             def rows(items):
                 return "".join(
@@ -578,6 +616,7 @@ def video_page():
                     tramos = len(webui_task.split_for_terms(script)) if script.strip() else 0
                     chips, more = f"<span class='sp-chip muted'>se buscan al generar · {tramos} tramos</span>", ""
                 md(f"<div class='sp-chips'><span class='label'>Clips por tramo:</span>{chips}{more}</div>")
+                clip_source_controls("vp")
 
     with right:
         sample = next((s.strip() for s in script.replace("\n", ". ").split(".") if s.strip()), "")
@@ -1564,14 +1603,16 @@ def settings_page():
                           "y evita repetir clips de tus videos anteriores. «Arte» usa solo obras de "
                           "dominio público del Met, el Art Institute of Chicago y el Smithsonian, "
                           "con zoom lento.",
-                     on_change=lambda: _persist({"video_source": st.session_state["set_source"]}))
+                     on_change=lambda: (_persist({"video_source": st.session_state["set_source"]}),
+                                        st.session_state.update(vp_source=st.session_state["set_source"])))
             st.session_state.setdefault("set_nasa", bool(config.app.get("nasa_images", True)))
             st.toggle("Incluir imágenes de la NASA", key="set_nasa",
                       disabled=st.session_state.get("set_source") != "mix",
                       help="Fotos reales del Hubble, del James Webb y de las misiones (dominio público), "
                            "con zoom lento. Ideal para videos del espacio; apágalo en videos de animales. "
                            "Solo con la fuente «Todas».",
-                      on_change=lambda: _persist({"nasa_images": st.session_state["set_nasa"]}))
+                      on_change=lambda: (_persist({"nasa_images": st.session_state["set_nasa"]}),
+                                         st.session_state.update(vp_nasa=st.session_state["set_nasa"])))
             help_urls = {"pexels": "pexels.com/api", "pixabay": "pixabay.com/api/docs",
                          "coverr": "coverr.co/developers"}
             for provider, name in FREE_SOURCES.items():
