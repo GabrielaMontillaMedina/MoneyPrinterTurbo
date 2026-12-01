@@ -1,0 +1,41 @@
+from app.models.schema import VideoAspect
+from app.services import material
+
+
+class _Response:
+    def __init__(self, items):
+        self._items = items
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return {"collection": {"items": self._items}}
+
+
+def _entry(nasa_id, title, width=1280, height=720, description="", keywords=()):
+    return {"data": [{"nasa_id": nasa_id, "media_type": "image", "title": title, "center": "JPL",
+                      "description": description, "keywords": list(keywords)}],
+            "links": [{"href": "x", "width": width, "height": height}]}
+
+
+def test_nasa_search_keeps_space_images_and_drops_people_copyright_and_wrong_shape(monkeypatch):
+    entries = [
+        _entry("PIA1", "Andromeda Galaxy"),
+        _entry("PIA2", "Team meeting at JPL"),
+        _entry("PIA3", "Nebula", description="Image copyright Jane Doe"),
+        _entry("PIA4", "Tall nebula", width=600, height=1200),
+    ]
+    monkeypatch.setattr(material, "trace_http_call", lambda *a, **k: _Response(entries))
+    items = material.search_videos_nasa("galaxy", 5, VideoAspect.landscape)
+    assert [i.source_info["asset_id"] for i in items] == ["PIA1"]
+    item = items[0]
+    assert item.provider == "nasa" and item.duration == 8
+    assert item.url.startswith("https://images-assets.nasa.gov/image/PIA1/PIA1~orig.jpg#clip=8&size=1920x1080")
+
+
+def test_nasa_search_failure_returns_nothing(monkeypatch):
+    def boom(*a, **k):
+        raise OSError("sin red")
+    monkeypatch.setattr(material, "trace_http_call", boom)
+    assert material.search_videos_nasa("galaxy", 5, VideoAspect.landscape) == []

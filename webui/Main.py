@@ -47,6 +47,8 @@ LOGO_SVG = ("<svg class='sp-logo' width='26' height='26' viewBox='0 0 64 64' ari
             "<rect x='27' y='8' width='14' height='48' rx='3' fill='var(--accent)'></rect></svg>")
 WORDS_PER_MINUTE = 150  # ritmo medio de narración en español con Edge TTS
 FREE_SOURCES = {"pexels": "Pexels", "pixabay": "Pixabay", "coverr": "Coverr"}
+# Opciones del selector: los tres bancos o «Todas» (busca en los que tengan clave y mezcla).
+SOURCE_CHOICES = {"mix": "Todas (más variedad)", **FREE_SOURCES}
 SECTIONS = [("video", "Video 16:9"), ("shorts", "Shorts 9:16"),
             ("library", "Biblioteca"), ("settings", "Ajustes")]
 # Fases que publica el motor (generation_progress) → pasos de la barra de proceso.
@@ -250,7 +252,10 @@ def missing_requirements() -> list[str]:
     elif not config.app.get("ollama_model_name"):
         problems.append("Elige un modelo de Ollama en **Ajustes**.")
     source = config.app.get("video_source", "pexels")
-    if source not in FREE_SOURCES:
+    if source == "mix":
+        if not any(source_keys(s) for s in FREE_SOURCES):
+            problems.append("Añade al menos una clave gratuita de Pexels, Pixabay o Coverr en **Ajustes**.")
+    elif source not in FREE_SOURCES:
         problems.append("Elige Pexels, Pixabay o Coverr como banco de clips en **Ajustes**.")
     elif not source_keys(source):
         problems.append(f"Añade tu clave gratuita de {FREE_SOURCES[source]} en **Ajustes**.")
@@ -483,7 +488,7 @@ def nav_panel():
                     # Una verificación por sesión de cada clave guardada.
                     st.session_state[f"check_{provider}"] = cached_key_check(provider, keys[0])
                 check = st.session_state.get(f"check_{provider}")
-                tag = "en uso" if provider == active else ""
+                tag = "en uso" if provider == active or (active == "mix" and keys) else ""
                 if not keys:
                     clip_rows.append(("off", f"{name} · sin clave", tag))
                 elif check is None:
@@ -1242,7 +1247,18 @@ def pick_for_shorts(path: str):
     go("shorts")
 
 
+def _delete_video(final_video: str):
+    try:
+        freed = exporter.delete_video(final_video)
+        st.session_state["library_msg"] = f"Video borrado · {exporter.human_size(freed)} liberados"
+    except (OSError, ValueError) as exc:
+        st.session_state["library_msg"] = f"No se pudo borrar: {exc}"
+    cached_cache_size.clear()
+
+
 def video_gallery(limit: int, key_prefix: str, columns: int = 3):
+    if st.session_state.get("library_msg"):
+        md(f"<div class='sp-meta'><span class='sp-dot ok'></span>{esc(st.session_state.pop('library_msg'))}</div>")
     videos = shorts.list_task_videos(limit=limit)
     if not videos:
         md("<div class='sp-empty'>Todavía no has generado videos. Cuando termines el primero aparecerá aquí.</div>")
@@ -1254,11 +1270,18 @@ def video_gallery(limit: int, key_prefix: str, columns: int = 3):
                 st.video(item.final_video)
                 md(f"<div class='sp-clip-title'>{esc(item.topic or 'Sin título')}</div>"
                    f"<div class='sp-clip-meta'>{esc(item.label.split(' · ')[-1])}</div>")
-                b1, b2 = st.columns(2)
+                b1, b2, b3 = st.columns([5, 5, 3])
                 b1.button("Abrir carpeta", key=f"{key_prefix}_open_{i}", on_click=open_video_folder,
                           args=(item.final_video, item.topic), use_container_width=True)
                 b2.button("Crear shorts →", key=f"{key_prefix}_shorts_{i}", on_click=pick_for_shorts,
                           args=(item.final_video,), use_container_width=True)
+                busy = webui_task.is_busy()
+                with b3.popover("Borrar", disabled=busy, use_container_width=True,
+                                help="No disponible mientras se genera un video." if busy else None):
+                    st.write("Se borrará este video, sus shorts y sus archivos de trabajo para liberar espacio. "
+                             "El historial de clips usados se mantiene.")
+                    st.button("Sí, borrar", key=f"{key_prefix}_delete_{i}", type="primary",
+                              on_click=_delete_video, args=(item.final_video,))
 
 
 def library_page():
@@ -1288,7 +1311,9 @@ def _save_key(provider: str):
     keys = [k.strip() for k in raw.replace("\n", ",").split(",") if k.strip()]
     _persist({f"{provider}_api_keys": keys})
     st.session_state[f"check_{provider}"] = (key_check.CHECKS[provider](keys[0]) if keys else None)
-    if keys and st.session_state[f"check_{provider}"].ok and not source_keys(config.app.get("video_source", "")):
+    current_source = config.app.get("video_source", "")
+    if (keys and st.session_state[f"check_{provider}"].ok and current_source != "mix"
+            and not source_keys(current_source)):
         # Primera clave válida: úsala como fuente si la actual no tiene clave.
         _persist({"video_source": provider})
         st.session_state["set_source"] = provider
@@ -1405,7 +1430,7 @@ def settings_page():
     st.session_state.setdefault("set_ollama_url", config.app.get("ollama_base_url", ""))
     st.session_state.setdefault("set_ollama_model", config.app.get("ollama_model_name", ""))
     st.session_state.setdefault("set_source", config.app.get("video_source", "pexels")
-                                if config.app.get("video_source") in FREE_SOURCES else "pexels")
+                                if config.app.get("video_source") in SOURCE_CHOICES else "pexels")
     st.session_state.setdefault("set_lang", config.ui.get("voice_lang", DEFAULT_LANG))
     st.session_state.setdefault("set_subs", config.app.get("subtitle_provider", "edge")
                                 if config.app.get("subtitle_provider") in ("edge", "whisper") else "edge")
@@ -1531,9 +1556,18 @@ def settings_page():
     with c2:
         with st.container(border=True, key="card_8"):
             md("<div class='sp-card-title'>Banco de clips<span class='meta'>claves gratuitas</span></div>")
-            st.radio("Fuente de clips para tus videos", list(FREE_SOURCES), horizontal=True, key="set_source",
-                     format_func=FREE_SOURCES.get,
+            st.radio("Fuente de clips para tus videos", list(SOURCE_CHOICES), horizontal=True, key="set_source",
+                     format_func=SOURCE_CHOICES.get,
+                     help="«Todas» busca a la vez en Pexels, Pixabay y Coverr (los que tengan clave) "
+                          "y evita repetir clips de tus videos anteriores.",
                      on_change=lambda: _persist({"video_source": st.session_state["set_source"]}))
+            st.session_state.setdefault("set_nasa", bool(config.app.get("nasa_images", True)))
+            st.toggle("Incluir imágenes de la NASA", key="set_nasa",
+                      disabled=st.session_state.get("set_source") != "mix",
+                      help="Fotos reales del Hubble, del James Webb y de las misiones (dominio público), "
+                           "con zoom lento. Ideal para videos del espacio; apágalo en videos de animales. "
+                           "Solo con la fuente «Todas».",
+                      on_change=lambda: _persist({"nasa_images": st.session_state["set_nasa"]}))
             help_urls = {"pexels": "pexels.com/api", "pixabay": "pixabay.com/api/docs",
                          "coverr": "coverr.co/developers"}
             for provider, name in FREE_SOURCES.items():

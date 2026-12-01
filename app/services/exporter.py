@@ -129,6 +129,51 @@ def export_shorts(topic: str, source_video: str, outputs: list[dict]) -> str | N
         return None
 
 
+def _export_folders_of(final_video: str) -> list[Path]:
+    """Carpetas de la carpeta de destino que contienen este video (enlace duro o copia exportada)."""
+    out = output_dir()
+    if not out.is_dir():
+        return []
+    task_directory = os.path.dirname(final_video)
+    topic = task_topic(task_directory)
+    expected = folder_for(topic, os.path.getmtime(final_video)) if topic else None
+    found = []
+    for folder in out.iterdir():
+        if not folder.is_dir():
+            continue
+        for video in folder.glob("*.mp4"):
+            try:
+                same = os.path.samefile(video, final_video)
+            except OSError:
+                same = False
+            # Copia (otro disco): misma carpeta y nombre que habría puesto export_task.
+            if same or (expected is not None and folder == expected and video.name == f"{safe_name(topic)}.mp4"):
+                found.append(folder)
+                break
+    return found
+
+
+def delete_video(final_video: str) -> int:
+    """Borra un video terminado: su trabajo en storage/tasks y su carpeta exportada (con sus shorts).
+
+    Devuelve los bytes liberados en disco. No toca el historial de clips usados ni la caché.
+    """
+    task_root = Path(utils.task_dir()).resolve()
+    task_directory = Path(final_video).resolve().parent
+    if task_directory.parent != task_root:
+        raise ValueError(f"not a task video: {final_video}")
+    folders = _export_folders_of(str(task_directory / Path(final_video).name))
+    free_before = shutil.disk_usage(task_root).free
+    errors = []
+    for path in [*folders, task_directory]:
+        shutil.rmtree(path, onerror=lambda _f, p, exc: errors.append(f"{Path(p).name}: {exc[1]}"))
+    if errors:
+        logger.warning(f"some files could not be deleted: {errors[:3]}")
+    freed = max(0, shutil.disk_usage(task_root).free - free_before)
+    logger.info(f"video deleted: task={task_directory.name}, export_folders={len(folders)}, freed={freed} bytes")
+    return freed
+
+
 def open_folder(path: str | Path) -> bool:
     from app import desktop_storage
 

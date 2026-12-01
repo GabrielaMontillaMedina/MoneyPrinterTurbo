@@ -1,7 +1,10 @@
+import itertools
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from functools import partial
 import math
+import re
+import io
 import operator
 import os
 import random
@@ -10,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, List
-from urllib.parse import quote_plus, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, quote_plus, urlencode, urlsplit, urlunsplit
 
 import requests
 from loguru import logger
@@ -23,6 +26,7 @@ from app.models.schema import MaterialInfo, VideoAspect, VideoConcatMode
 from app.services import (
     generation_progress,
     material_cache,
+    material_history,
     material_upload,
     task_artifacts,
 )
@@ -157,6 +161,7 @@ def _persist_material_sources(
                 f"saved material source records: "
                 f"task_id={task_id}, count={len(material_sources)}"
             )
+        material_history.mark_used(material_sources)
     except Exception as exc:
         # task_artifacts 自身已经按失败降级设计，这里仍保留最后一道隔离，
         # 防止未来实现调整或目录解析异常意外影响素材下载返回值。
@@ -378,7 +383,8 @@ def search_videos_pexels(
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36",
     }
     # Build URL
-    params = {"query": search_term, "per_page": 20}
+    # 80 es el máximo de Pexels: más candidatos para no repetir clips entre videos.
+    params = {"query": search_term, "per_page": 80}
     if aspect != VideoAspect.square:
         params["orientation"] = aspect.name
     query_url = f"https://api.pexels.com/v1/videos/search?{urlencode(params)}"
@@ -491,7 +497,7 @@ def search_videos_pixabay(
     params = {
         "q": search_term,
         "video_type": "all",  # Accepted values: "all", "film", "animation"
-        "per_page": 50,
+        "per_page": 100,
         "key": api_key,
     }
     query_url = f"https://pixabay.com/api/videos/?{urlencode(params)}"
@@ -811,6 +817,8 @@ def save_video(
         save_dir = utils.storage_dir("cache_videos")
 
     os.makedirs(save_dir, exist_ok=True)
+    if _is_nasa_image_url(video_url):
+        return _save_nasa_image_clip(video_url, save_dir)
 
     # Query parameters can identify the asset itself (for example,
     # /download?file_id=123). Dropping the query makes unrelated paid videos
@@ -1287,6 +1295,191 @@ def _select_materials_until_duration(
     return selected
 
 
+# ---------------------------------------------------------------------------
+# NASA Image and Video Library (images.nasa.gov): imágenes del espacio de dominio
+# público, sin clave. Sus videos son casi todos entrevistas y charlas, así que se
+# usan las IMÁGENES: cada una se convierte en un clip con zoom lento al descargarla.
+# ---------------------------------------------------------------------------
+
+_NASA_SEARCH_URL = "https://images-api.nasa.gov/search"
+_NASA_ASSET_PREFIX = "https://images-assets.nasa.gov/image/"
+_NASA_MIN_CLIP_SECONDS = 8
+_NASA_MAX_IMAGE_BYTES = 80 * 1024 * 1024
+_NASA_MAX_SIDE = 2400            # margen para el zoom sin renderizar fotos gigantes
+# Fotos de personas, actos y edificios: no sirven como imagen de documental espacial.
+_NASA_SKIP_WORDS = (
+    "meeting", "conference", "briefing", "ceremony", "award", "portrait", "visit", "visits",
+    "employee", "employees", "team", "panel", "speaks", "speech", "interview", "press",
+    "groundbreaking", "building", "office", "staff", "tour", "students", "children", "logo",
+)
+
+
+def nasa_images_enabled() -> bool:
+    return bool(config.app.get("nasa_images", True))
+
+
+def search_videos_nasa(
+    search_term: str,
+    minimum_duration: int,
+    video_aspect: VideoAspect = VideoAspect.portrait,
+) -> List[MaterialInfo]:
+    aspect = VideoAspect(video_aspect)
+    params = {"q": search_term, "media_type": "image", "page_size": 100}
+    logger.info(f"searching images on nasa: term={search_term!r}")
+    try:
+        r = trace_http_call(
+            "GET", requests.get, f"{_NASA_SEARCH_URL}?{urlencode(params)}",
+            proxies=config.proxy, verify=_get_tls_verify(), timeout=(30, 60),
+        )
+        r.raise_for_status()
+        entries = (r.json().get("collection") or {}).get("items") or []
+    except Exception as exc:
+        logger.error(f"nasa image search failed: {type(exc).__name__}: {exc}")
+        return []
+
+    duration = max(_NASA_MIN_CLIP_SECONDS, int(minimum_duration or 0))
+    items: List[MaterialInfo] = []
+    for entry in entries:
+        data = (entry.get("data") or [{}])[0] if isinstance(entry, dict) else {}
+        nasa_id = str(data.get("nasa_id") or "").strip()
+        if not nasa_id or data.get("media_type") != "image" or "/" in nasa_id:
+            continue
+        text = " ".join(str(data.get(k) or "") for k in ("title", "description")).lower()
+        keywords = " ".join(str(k) for k in data.get("keywords") or []).lower()
+        # Dominio público salvo que se indique otro titular: se descarta lo que lo indique.
+        if "copyright" in text or "©" in text:
+            continue
+        words = set(re.findall(r"[a-z]+", f"{text} {keywords}"))
+        if words.intersection(_NASA_SKIP_WORDS):
+            continue
+        preview = next((l for l in entry.get("links") or [] if isinstance(l, dict) and l.get("width")), None)
+        width, height = (preview or {}).get("width"), (preview or {}).get("height")
+        try:
+            ratio = float(width) / float(height)
+        except (TypeError, ValueError, ZeroDivisionError):
+            continue
+        if aspect == VideoAspect.landscape and ratio < 1.2:
+            continue
+        if aspect == VideoAspect.portrait and ratio > 1.0:
+            continue
+        item = MaterialInfo()
+        item.provider = "nasa"
+        # El fragmento lleva la duración del clip; no se envía en la petición HTTP.
+        out_w, out_h = aspect.to_resolution()
+        item.url = (f"{_NASA_ASSET_PREFIX}{quote(nasa_id)}/{quote(nasa_id)}~orig.jpg"
+                    f"#clip={duration}&size={out_w}x{out_h}")
+        item.duration = duration
+        item.source_info = {
+            "provider": "nasa",
+            "search_term": search_term,
+            "asset_id": nasa_id,
+            "source_page": f"https://images.nasa.gov/details/{quote(nasa_id)}",
+            "creator": {"name": str(data.get("center") or "NASA")[:80]},
+            "rendition": {"id": "orig", "width": width, "height": height},
+        }
+        items.append(item)
+    return items
+
+
+def _is_nasa_image_url(url: str) -> bool:
+    return isinstance(url, str) and url.startswith(_NASA_ASSET_PREFIX)
+
+
+def _save_nasa_image_clip(image_url: str, save_dir: str) -> str:
+    """Descarga una imagen de la NASA (orig; si falla, large) y la convierte en clip con zoom lento."""
+    import subprocess
+    from urllib.parse import parse_qs
+
+    from PIL import Image
+
+    url, _, fragment = image_url.partition("#")
+    options = parse_qs(fragment)
+    try:
+        duration = max(1, int(options.get("clip", [_NASA_MIN_CLIP_SECONDS])[0]))
+        out_w, out_h = (int(v) for v in options.get("size", ["1920x1080"])[0].split("x"))
+    except ValueError:
+        duration, out_w, out_h = _NASA_MIN_CLIP_SECONDS, 1920, 1080
+    nasa_id = url.rsplit("/", 1)[-1].split("~", 1)[0]
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", nasa_id)[:120]
+    clip_path = os.path.join(save_dir, f"nasa-{safe_id}-{duration}s-{out_w}x{out_h}.mp4")
+    if os.path.isfile(clip_path) and os.path.getsize(clip_path) > 0:
+        return clip_path
+
+    image_path = os.path.join(save_dir, f"nasa-{safe_id}.jpg")
+    if not (os.path.isfile(image_path) and os.path.getsize(image_path) > 0):
+        last_error = None
+        for candidate in (url, url.replace("~orig.jpg", "~large.jpg")):
+            try:
+                with trace_http_call("GET", requests.get, candidate, proxies=config.proxy,
+                                     verify=_get_tls_verify(), timeout=(30, 120), stream=True) as response:
+                    response.raise_for_status()
+                    buffer = bytearray()
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
+                        buffer.extend(chunk)
+                        if len(buffer) > _NASA_MAX_IMAGE_BYTES:
+                            raise ValueError("nasa image exceeds 80 MB")
+                Image.MAX_IMAGE_PIXELS = 400_000_000
+                with Image.open(io.BytesIO(bytes(buffer))) as img:
+                    img = img.convert("RGB")
+                    img.thumbnail((_NASA_MAX_SIDE, _NASA_MAX_SIDE), Image.LANCZOS)
+                    descriptor, temp = tempfile.mkstemp(prefix=".nasa-", suffix=".jpg", dir=save_dir)
+                    os.close(descriptor)
+                    img.save(temp, "JPEG", quality=92)
+                os.replace(temp, image_path)
+                break
+            except Exception as exc:  # orig muy grande, TIFF raro, etc.: se prueba la versión large
+                last_error = exc
+        else:
+            raise RuntimeError(f"nasa image download failed: {last_error}")
+
+    # Zoom lento (Ken Burns) con zoompan sobre la foto al doble de tamaño: suave, sin saltos de
+    # píxel, y ~5 s por imagen (el zoom de MoviePy fotograma a fotograma tardaba ~2 min).
+    frames = duration * 30
+    big_w, big_h = out_w * 2, out_h * 2
+    vf = (f"scale={big_w}:{big_h}:force_original_aspect_ratio=increase,crop={big_w}:{big_h},"
+          f"zoompan=z='1+0.12*on/{frames}':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:"
+          f"s={out_w}x{out_h}:fps=30,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+          "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv")
+    descriptor, temp_clip = tempfile.mkstemp(prefix=".nasa-", suffix=".mp4", dir=save_dir)
+    os.close(descriptor)
+    try:
+        done = subprocess.run(
+            [utils.get_ffmpeg_binary(), "-nostdin", "-v", "error", "-y", "-loop", "1", "-framerate", "30",
+             "-i", image_path, "-vf", vf, "-frames:v", str(frames), "-an",
+             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", temp_clip],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
+        )
+        if done.returncode != 0 or os.path.getsize(temp_clip) == 0:
+            raise RuntimeError(f"nasa zoom clip failed: {(done.stderr or '').strip()[-200:]}")
+        os.replace(temp_clip, clip_path)
+        temp_clip = ""
+    finally:
+        if temp_clip and os.path.exists(temp_clip):
+            os.remove(temp_clip)
+    return clip_path
+
+
+MIX_SOURCE = "mix"
+# Por nombre y no por referencia: así se resuelve en cada llamada (y los tests pueden sustituirlas).
+_REMOTE_SEARCHERS = {
+    "pexels": "search_videos_pexels",
+    "pixabay": "search_videos_pixabay",
+    "coverr": "search_videos_coverr",
+    "nasa": "search_videos_nasa",
+}
+
+
+def _providers_for_source(source: str) -> list[str]:
+    """Bancos a consultar. «mix» = todos los que tengan clave; si ninguno, Pexels."""
+    if source in _REMOTE_SEARCHERS:
+        return [source]
+    if source == MIX_SOURCE:
+        with_keys = [p for p in ("pexels", "pixabay", "coverr") if config.app.get(f"{p}_api_keys")]
+        # La NASA no pide clave: entra en «Todas» si está activada (útil en videos del espacio).
+        return (with_keys or ["pexels"]) + (["nasa"] if nasa_images_enabled() else [])
+    return ["pexels"]
+
+
 def download_videos(
     task_id: str,
     search_terms: List[str],
@@ -1307,28 +1500,37 @@ def download_videos(
     stock sources count each video by the seconds its first clip fills at that
     speed.
     """
-    provider = "pexels"
-    remote_search_videos = search_videos_pexels
     duration_reached = operator.gt
-    if source == "pixabay":
-        provider = "pixabay"
-        remote_search_videos = search_videos_pixabay
-    elif source == "coverr":
-        provider = "coverr"
-        remote_search_videos = search_videos_coverr
+    providers = _providers_for_source(source)
+
+    def search_one(provider: str, search_term: str, minimum_duration: int,
+                   video_aspect: VideoAspect) -> List[MaterialInfo]:
+        return _search_videos_with_cache(
+            provider=provider,
+            search_videos=globals()[_REMOTE_SEARCHERS[provider]],
+            search_term=search_term,
+            minimum_duration=minimum_duration,
+            video_aspect=video_aspect,
+        )
 
     def search_videos(
         search_term: str,
         minimum_duration: int,
         video_aspect: VideoAspect,
     ) -> List[MaterialInfo]:
-        return _search_videos_with_cache(
-            provider=provider,
-            search_videos=remote_search_videos,
-            search_term=search_term,
-            minimum_duration=minimum_duration,
-            video_aspect=video_aspect,
-        )
+        if len(providers) == 1:
+            items = search_one(providers[0], search_term, minimum_duration, video_aspect)
+        else:
+            # «Todas»: un resultado de cada banco por turno, para que ninguno acapare el video.
+            groups = []
+            for provider in providers:
+                try:
+                    groups.append(search_one(provider, search_term, minimum_duration, video_aspect))
+                except Exception as exc:  # un banco caído no deja el término sin clips
+                    logger.warning(f"{provider} search failed for {search_term!r}: {type(exc).__name__}: {exc}")
+            items = [item for row in itertools.zip_longest(*groups) for item in row if item is not None]
+        # Los clips ya usados en videos anteriores pasan al final de la cola.
+        return material_history.prefer_unused(items)
 
     material_directory = config.app.get("material_directory", "").strip()
     if material_directory == "task":
@@ -1375,6 +1577,8 @@ def download_videos(
     concat_mode_value = getattr(video_concat_mode, "value", video_concat_mode)
     if concat_mode_value == VideoConcatMode.random.value:
         random.shuffle(valid_video_items)
+        # Barajar sin perder la preferencia: primero clips nuevos, luego ya usados.
+        valid_video_items = material_history.prefer_unused(valid_video_items)
 
     total_duration = 0.0
     on_downloaded = _covered_duration_reporter(
