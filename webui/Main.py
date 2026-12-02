@@ -61,6 +61,7 @@ PIPELINE = [
     ("Render", {"rendering"}),
 ]
 POSITIONS = {"bottom": "Abajo", "center": "Centro", "top": "Arriba"}
+SUBTITLE_ANIMATIONS = {"pop_spring": "Rebote al aparecer", "none": "Sin animación"}
 LANGS = {"es-": "Español", "en-": "Inglés", "fr-": "Francés", "de-": "Alemán", "ko-": "Coreano",
          "pt-": "Portugués", "it-": "Italiano", "ja-": "Japonés", "zh-": "Chino",
          "todos": "Todos los idiomas"}
@@ -714,6 +715,10 @@ def video_page():
             font_size = c1.number_input("Tamaño", 30, 120, 54, key="sub_size", disabled=not subtitles_on)
             text_color = c2.color_picker("Texto", "#FFFFFF", key="sub_color", disabled=not subtitles_on)
             stroke_color = c3.color_picker("Borde", "#000000", key="sub_stroke", disabled=not subtitles_on)
+            sub_animation = st.selectbox(
+                "Animación", list(SUBTITLE_ANIMATIONS), format_func=SUBTITLE_ANIMATIONS.get,
+                key="sub_animation", disabled=not subtitles_on,
+                help="Cómo aparece cada frase. El rebote le da vida sin distraer.")
 
         with st.expander("Avanzado"):
             value_row("Duración máxima por clip", f"{st.session_state.get('clip_seconds', 6)} s")
@@ -744,7 +749,7 @@ def video_page():
             voice_name=voice_name, voice_rate=voice_rate,
             subtitle_enabled=subtitles_on, subtitle_position=position, font_name=font_name,
             font_size=int(font_size), text_fore_color=text_color, stroke_color=stroke_color,
-            stroke_width=1.5,
+            stroke_width=1.5, subtitle_animation=sub_animation,
             bgm_type="" if music_choice == "none" else ("custom" if bgm_file else "random"),
             bgm_file=bgm_file, bgm_volume=bgm_volume,
             n_threads=max(2, (os.cpu_count() or 4) // 2),

@@ -1720,6 +1720,398 @@ def _subtitle_font_supports_sample(font_path: str, sample: str) -> bool:
         return True
 
 
+# ---------------------------------------------------------------------------------------------------
+# Render final rápido con FFmpeg
+#
+# MoviePy pega los subtítulos fotograma a fotograma en Python (un núcleo): un video de 17 min tardaba
+# más de una hora. Aquí cada subtítulo se dibuja UNA vez con el mismo código de siempre, se guarda como
+# PNG transparente del tamaño del video y FFmpeg lo superpone y mezcla el audio con todos los núcleos.
+# Si algo falla se devuelve None y generate_video sigue por el camino de MoviePy.
+# ---------------------------------------------------------------------------------------------------
+_FAST_RENDER_STALL_SECONDS = 600
+_SUBTITLE_OVERLAP_TOLERANCE = 0.05
+
+
+def _fast_final_render_enabled() -> bool:
+    value = config.app.get("fast_final_render", True)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no", "off")
+    return bool(value)
+
+
+def _subtitle_layer_rgba(clip, canvas_size: tuple[int, int]) -> tuple[Image.Image, int, int]:
+    """El subtítulo como imagen RGBA y su esquina en el lienzo: los mismos píxeles y la misma posición
+    que pinta video_effects._compose_layer_in_box en el camino de MoviePy."""
+    from moviepy.tools import compute_position
+
+    color = np.asarray(clip.get_frame(0), dtype=np.uint8)
+    height, width = color.shape[:2]
+    x, y = compute_position((width, height), canvas_size, clip.pos(0), clip.relative_pos)
+    layer = Image.fromarray(color)
+    if clip.mask is not None:
+        mask = Image.fromarray((clip.mask.get_frame(0) * 255).astype("uint8")).convert("L")
+        if mask.size != layer.size:
+            fitted = Image.new("L", layer.size, 0)
+            fitted.paste(mask, (0, 0))
+            mask = fitted
+        layer = layer.convert("RGBA")
+        layer.putalpha(mask)
+    else:
+        layer = layer.convert("RGBA")
+    return layer, int(x), int(y)
+
+
+def _subtitle_canvas(layer: Image.Image, x: int, y: int, canvas_size: tuple[int, int],
+                     scale: float = 1.0) -> Image.Image:
+    """Pega el subtítulo en un lienzo transparente (la franja de subtítulos), escalado desde su centro.
+
+    A diferencia de MoviePy, el rebote no se recorta dentro de la caja del subtítulo: al pasar de 1
+    (el «sobre-rebote») se ve entero."""
+    canvas = Image.new("RGBA", canvas_size, (0, 0, 0, 0))
+    if scale == 1.0:
+        canvas.paste(layer, (x, y))
+        return canvas
+    width, height = layer.size
+    scaled_w, scaled_h = max(1, int(round(width * scale))), max(1, int(round(height * scale)))
+    scaled = layer.resize((scaled_w, scaled_h), Image.Resampling.BILINEAR)
+    canvas.paste(scaled, (x + (width - scaled_w) // 2, y + (height - scaled_h) // 2))
+    return canvas
+
+
+def _subtitle_band(boxes, canvas_size: tuple[int, int], max_scale: float) -> tuple[int, int, int, int]:
+    """La franja mínima del video que cubre todos los subtítulos (con el rebote a su tamaño máximo).
+
+    Superponer solo esa franja en vez del fotograma entero ahorra crear, guardar y mezclar píxeles
+    vacíos. Coordenadas pares: yuva420p submuestrea el color de 2 en 2."""
+    width, height = canvas_size
+    left, top, right, bottom = width, height, 0, 0
+    for x, y, w, h in boxes:
+        grow_w, grow_h = w * (max_scale - 1) / 2, h * (max_scale - 1) / 2
+        left, top = min(left, x - grow_w), min(top, y - grow_h)
+        right, bottom = max(right, x + w + grow_w), max(bottom, y + h + grow_h)
+    left, top = max(0, int(math.floor(left)) - 2), max(0, int(math.floor(top)) - 2)
+    right, bottom = min(width, int(math.ceil(right)) + 2), min(height, int(math.ceil(bottom)) + 2)
+    left, top = left - left % 2, top - top % 2
+    right, bottom = min(width, right + right % 2), min(height, bottom + bottom % 2)
+    if right - left < 2 or bottom - top < 2:
+        return 0, 0, width, height
+    return left, top, right - left, bottom - top
+
+
+def _build_subtitle_track(cues, build_clip, canvas_size: tuple[int, int], video_duration: float,
+                          animate: bool, work_dir: str, progress: Callable[[float], None] | None = None):
+    """Escribe los PNG de los subtítulos y una lista ffconcat que los coloca en el tiempo.
+
+    Devuelve (ruta de la lista, (x, y) de la franja en el video), o None si los subtítulos se solapan
+    (caso raro que el camino de MoviePy sí sabe pintar: mejor dejárselo a él)."""
+    from app.services import cancellation
+
+    # 1.ª pasada: dibujar cada subtítulo una vez (mismo código que MoviePy) y medir la franja.
+    timed = []
+    cursor = 0.0
+    total = max(1, len(cues))
+    for index, item in enumerate(cues):
+        cancellation.check()
+        (start, end), _text = item
+        start, end = max(0.0, float(start)), min(float(end), video_duration)
+        if end <= start:
+            continue
+        if start < cursor - _SUBTITLE_OVERLAP_TOLERANCE:
+            logger.info("fast final render: overlapping subtitles, using MoviePy")
+            return None
+        start = max(start, cursor)
+        if end <= start:
+            continue
+        clip = build_clip(item)
+        try:
+            layer, x, y = _subtitle_layer_rgba(clip, canvas_size)
+        finally:
+            # close() basta: close_clip() fuerza gc.collect(), 25 ms por subtítulo.
+            clip.close()
+        timed.append((index, start, end, layer, x, y))
+        cursor = end
+        if progress:
+            progress(0.7 * (index + 1) / total)
+
+    max_scale = _MAX_SUBTITLE_SPRING_SCALE if animate else 1.0
+    band_x, band_y, band_w, band_h = _subtitle_band(
+        [(x, y, layer.width, layer.height) for _, _, _, layer, x, y in timed], canvas_size, max_scale)
+    band_size = (band_w, band_h)
+
+    blank_name = "blank.png"
+    Image.new("RGBA", band_size, (0, 0, 0, 0)).save(os.path.join(work_dir, blank_name), compress_level=1)
+
+    def boundary(seconds: float) -> float:
+        return round(seconds, 6)
+
+    # 2.ª pasada: los fotogramas de la franja (rebote incluido) y su lugar en el tiempo.
+    entries: list[tuple[str, float]] = []      # (archivo, instante en que empieza)
+    cursor = 0.0
+    pending = []
+    with ThreadPoolExecutor(max_workers=max(2, min(8, (os.cpu_count() or 4)))) as pool:
+        for done, (index, start, end, layer, x, y) in enumerate(timed):
+            cancellation.check()
+            x, y = x - band_x, y - band_y
+            if start > cursor:
+                entries.append((blank_name, boundary(cursor)))
+
+            frame_start = start
+            if animate:
+                # Los mismos instantes que muestrearía MoviePy: un fotograma de salida cada 1/fps.
+                anim_duration = min(_SUBTITLE_SPRING_DURATION_SECONDS, end - start)
+                frame_index = math.ceil(start * fps - 1e-9)
+                step = 0
+                while True:
+                    t_out = frame_index / fps
+                    local = t_out - start
+                    if local >= anim_duration or t_out >= end:
+                        break
+                    name = f"s{index:05d}_{step:02d}.png"
+                    image = _subtitle_canvas(layer, x, y, band_size,
+                                             _get_subtitle_spring_scale(local, anim_duration))
+                    pending.append(pool.submit(image.save, os.path.join(work_dir, name), compress_level=1))
+                    entries.append((name, boundary(frame_start)))
+                    frame_index += 1
+                    step += 1
+                    frame_start = frame_index / fps
+            if frame_start < end:
+                name = f"s{index:05d}.png"
+                image = _subtitle_canvas(layer, x, y, band_size)
+                pending.append(pool.submit(image.save, os.path.join(work_dir, name), compress_level=1))
+                entries.append((name, boundary(frame_start)))
+            cursor = end
+            if progress:
+                progress(0.7 + 0.3 * (done + 1) / max(1, len(timed)))
+        for future in pending:
+            future.result()
+
+    if cursor < video_duration:
+        entries.append((blank_name, boundary(cursor)))
+    if not entries:
+        entries.append((blank_name, 0.0))
+
+    list_path = os.path.join(work_dir, "subtitles.ffconcat")
+    with open(list_path, "w", encoding="utf-8") as fp:
+        fp.write("ffconcat version 1.0\n")
+        for position, (name, begins) in enumerate(entries):
+            ends = entries[position + 1][1] if position + 1 < len(entries) else max(video_duration, begins + 1)
+            fp.write(f"file '{name}'\nduration {max(0.000001, ends - begins):.6f}\n")
+        # El demuxer concat ignora la duración de la última entrada si no se repite el archivo.
+        fp.write(f"file '{entries[-1][0]}'\n")
+    return list_path, (band_x, band_y)
+
+
+def _run_ffmpeg_with_progress(command: list[str], duration: float,
+                              progress: Callable[[float], None] | None) -> tuple[int, str]:
+    """Ejecuta FFmpeg leyendo «-progress pipe:1» para mover la barra; respeta la cancelación."""
+    from app.services import cancellation
+
+    with tempfile.TemporaryFile(mode="w+b") as stderr_file:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=stderr_file,
+                                   stdin=subprocess.DEVNULL)
+        last_activity = time.monotonic()
+        last_report = 0.0
+        stop_event = threading.Event()
+
+        def watchdog():
+            while not stop_event.wait(5):
+                if time.monotonic() - last_activity > _FAST_RENDER_STALL_SECONDS:
+                    logger.warning("fast final render: ffmpeg stalled, stopping it")
+                    process.kill()
+                    return
+
+        guard = threading.Thread(target=watchdog, daemon=True)
+        guard.start()
+        try:
+            for raw in process.stdout:
+                last_activity = time.monotonic()
+                line = raw.decode("utf-8", "replace").strip()
+                if cancellation.is_cancelled(_current_task_id()):
+                    process.kill()
+                    break
+                key, _, value = line.partition("=")
+                if key in ("out_time_us", "out_time_ms") and value.isdigit() and duration > 0:
+                    fraction = min(1.0, int(value) / 1_000_000 / duration)
+                    now = time.monotonic()
+                    if progress and (now - last_report >= 2 or fraction >= 1.0):
+                        last_report = now
+                        progress(fraction)
+            process.wait()
+        finally:
+            stop_event.set()
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        cancellation.check()
+        stderr_file.seek(0)
+        error = stderr_file.read().decode("utf-8", "replace").strip()
+    return process.returncode, error
+
+
+def _current_task_id() -> str | None:
+    from app.services import generation_progress
+
+    reporter = generation_progress._current.get()
+    return getattr(reporter, "task_id", None)
+
+
+def _resolve_bgm_file(params: VideoParams, bgm_file_override: str | None) -> str:
+    """Archivo de música a mezclar ('' si no hay). Misma regla en los dos caminos de render."""
+    bgm_enabled = bgm_service.should_use_bgm(params.bgm_type, params.bgm_volume)
+    if not bgm_enabled and params.bgm_type:
+        # 所有 BGM 来源共用这一条短路规则。音量不大于 0 时不能解析随机或
+        # 自定义文件，也不能加载提供商返回的文件，避免无意义的 IO 和混音。
+        logger.info(
+            f"skipping background music because volume is not positive: "
+            f"type={params.bgm_type}, volume={params.bgm_volume}"
+        )
+    if not bgm_enabled:
+        return ""
+    # 提供商配乐可由任务编排层直接传入对应文件。None 表示沿用随机/自定义
+    # BGM 解析，空字符串明确禁用本条 BGM；但任何来源都必须先通过通用音量规则。
+    if bgm_file_override is not None:
+        return bgm_file_override
+    return get_bgm_file(bgm_type=params.bgm_type, bgm_file=params.bgm_file)
+
+
+def _render_final_with_ffmpeg(
+    video_path: str,
+    audio_path: str,
+    output_file: str,
+    params: VideoParams,
+    canvas_size: tuple[int, int],
+    cues: list,
+    build_clip: Callable,
+    bgm_file: str,
+    bgm_loops: bool,
+    progress_callback: Callable[[float], None] | None,
+) -> bool | None:
+    """Render final con FFmpeg. True si salió bien; None para que lo haga MoviePy."""
+    video_width, video_height = canvas_size
+    with _open_video_clip_quietly(video_path) as probe:
+        video_duration = float(probe.duration or 0)
+    if video_duration <= 0:
+        return None
+    with AudioFileClip(audio_path) as voice_probe:
+        audio_fps = int(voice_probe.fps or 44100)
+    bgm_duration = None
+    if bgm_file:
+        with AudioFileClip(bgm_file) as bgm_probe:
+            bgm_duration = float(bgm_probe.duration or 0)
+            audio_fps = max(audio_fps, int(bgm_probe.fps or 0))
+
+    # El 3 % inicial de la barra es dibujar los subtítulos; el resto, la codificación.
+    def report(fraction: float):
+        if progress_callback:
+            progress_callback(max(0.0, min(1.0, fraction)))
+
+    animate = getattr(params, "subtitle_animation", "none") in ("pop_spring", "spring", "pop")
+    work_dir = tempfile.mkdtemp(prefix="mpt-subs-")
+    staged_output = None
+    try:
+        subtitle_list, band_x, band_y = None, 0, 0
+        if cues:
+            started = time.monotonic()
+            track = _build_subtitle_track(
+                cues, build_clip, canvas_size, video_duration, animate, work_dir,
+                progress=lambda f: report(0.03 * f),
+            )
+            if track is None:
+                return None
+            subtitle_list, (band_x, band_y) = track
+            logger.info(f"fast final render: {len(cues)} subtitles drawn in "
+                        f"{time.monotonic() - started:.1f}s")
+
+        voice_volume = 1.0 if params.voice_volume is None else float(params.voice_volume)
+        inputs = ["-i", video_path]
+        video_graph = [f"[0:v]scale={video_width}:{video_height},fps={fps},format=yuv420p[base]"]
+        last_video = "base"
+        next_input = 1
+        if subtitle_list:
+            inputs += ["-f", "concat", "-safe", "0", "-i", subtitle_list]
+            video_graph.append(
+                f"[{next_input}:v]format=rgba,scale=out_color_matrix=bt709:out_range=tv,"
+                "format=yuva420p[subs]"
+            )
+            video_graph.append(
+                f"[base][subs]overlay={band_x}:{band_y}:format=yuv420:eof_action=repeat[ov]")
+            last_video = "ov"
+            next_input += 1
+        video_graph.append(
+            f"[{last_video}]setparams=color_primaries=bt709:color_trc=bt709:"
+            "colorspace=bt709:range=tv[vout]"
+        )
+        voice_input = next_input
+        inputs += ["-i", audio_path]
+        next_input += 1
+        # MoviePy lee todo el audio en estéreo (la voz mono queda igual en los dos canales) y suma las
+        # pistas sin normalizar: se hace lo mismo para que el volumen no cambie.
+        stereo = "aformat=sample_fmts=fltp:channel_layouts=stereo"
+        audio_graph = [f"[{voice_input}:a]{stereo},volume={voice_volume:.6f},apad[voice]"]
+        if bgm_file:
+            if bgm_loops:
+                inputs += ["-stream_loop", "-1"]
+            inputs += ["-i", bgm_file]
+            # Igual que MoviePy: el fundido de 3 s va al final de la música ya en bucle (= final del
+            # video); si la música viene del proveedor sin bucle, al final de su propio archivo.
+            fade_end = video_duration if bgm_loops else (bgm_duration or video_duration)
+            fade_start = max(0.0, fade_end - 3)
+            audio_graph.append(
+                f"[{next_input}:a]{stereo},volume={float(params.bgm_volume):.6f},"
+                f"afade=t=out:st={fade_start:.3f}:d=3[bgm]"
+            )
+            audio_graph.append("[voice][bgm]amix=inputs=2:duration=first:normalize=0[aout]")
+        else:
+            audio_graph.append("[voice]anull[aout]")
+        filter_graph = ";".join(video_graph + audio_graph)
+
+        descriptor, staged_output = tempfile.mkstemp(
+            prefix=f".{os.path.basename(output_file)}.", suffix=".mp4",
+            dir=os.path.dirname(os.path.abspath(output_file)),
+        )
+        os.close(descriptor)
+
+        def command_for(codec: str) -> list[str]:
+            return [
+                utils.get_ffmpeg_binary(), "-nostdin", "-hide_banner", "-v", "error", "-y",
+                "-progress", "pipe:1", "-nostats",
+                *inputs,
+                "-filter_complex", filter_graph,
+                "-map", "[vout]", "-map", "[aout]",
+                "-c:v", codec, "-pix_fmt", _codec_pix_fmt(codec), *_codec_quality_args(codec),
+                "-r", str(fps),
+                "-c:a", audio_codec, "-b:a", audio_bitrate, "-ar", str(audio_fps),
+                "-t", f"{video_duration:.3f}",
+                "-movflags", "+faststart",
+                staged_output,
+            ]
+
+        codecs = [_get_effective_video_codec()]
+        if codecs[0] != _DEFAULT_VIDEO_CODEC:
+            codecs.append(_DEFAULT_VIDEO_CODEC)
+        started = time.monotonic()
+        for attempt, codec in enumerate(codecs):
+            logger.info(f"fast final render: encoding {video_duration:.0f}s with {codec}")
+            returncode, error = _run_ffmpeg_with_progress(
+                command_for(codec), video_duration, lambda f: report(0.03 + 0.97 * f))
+            if returncode == 0 and os.path.getsize(staged_output) > 0:
+                if attempt:
+                    _disable_runtime_video_codec(codecs[0], "fast final render failed")
+                os.replace(staged_output, output_file)
+                staged_output = None
+                logger.info(f"fast final render: done in {time.monotonic() - started:.0f}s")
+                report(1.0)
+                return True
+            logger.warning(f"fast final render failed with {codec}: {error[-400:]}")
+        return None
+    finally:
+        if staged_output:
+            delete_files(staged_output)
+        import shutil
+
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def generate_video(
     video_path: str,
     audio_path: str,
@@ -1777,7 +2169,7 @@ def generate_video(
     # 避免同一视频中逐条字幕在两种字体之间来回切换。
     shaped_font = font_path
 
-    def create_text_clip(subtitle_item):
+    def create_text_clip(subtitle_item, animate: bool = True):
         params.font_size = int(params.font_size)
         params.stroke_width = int(params.stroke_width)
         phrase = subtitle_item[1]
@@ -1956,7 +2348,7 @@ def generate_video(
 
         # 弹跳动画只在用户显式选择时启用；默认 none 完全沿用原字幕渲染路径。
         anim_type = getattr(params, "subtitle_animation", "none")
-        if anim_type in ("pop_spring", "spring", "pop"):
+        if animate and anim_type in ("pop_spring", "spring", "pop"):
             _clip = _apply_subtitle_spring_animation(_clip, duration)
 
         if params.subtitle_position == "bottom":
@@ -1980,6 +2372,33 @@ def generate_video(
         else:  # center
             _clip = _clip.with_position(("center", "center"))
         return _clip
+
+    bgm_file = _resolve_bgm_file(params, bgm_file_override)
+
+    if _fast_final_render_enabled():
+        try:
+            cues = []
+            if params.subtitle_enabled and subtitle_path and os.path.exists(subtitle_path):
+                cues = moviepy_subtitles(subtitle_path)
+                shaped_font = subtitle_shaping.video_font(font_path, (text for _, text in cues))
+            with _stage_heartbeat("final video render (ffmpeg)"):
+                if _render_final_with_ffmpeg(
+                    video_path=video_path,
+                    audio_path=audio_path,
+                    output_file=output_file,
+                    params=params,
+                    canvas_size=(video_width, video_height),
+                    cues=cues,
+                    build_clip=lambda item: create_text_clip(item, animate=False),
+                    bgm_file=bgm_file,
+                    bgm_loops=bgm_file_override is None,
+                    progress_callback=progress_callback,
+                ):
+                    return True
+        except Exception:
+            # TaskCancelled hereda de BaseException y sí sale de aquí: cancelar no cae en MoviePy.
+            logger.exception("fast final render failed, falling back to MoviePy")
+        logger.info("final video render: using MoviePy")
 
     # MoviePy 的 CompositeAudioClip.close() 不会关闭子 AudioFileClip。这里用
     # ExitStack 显式持有所有原始文件 reader，确保成功、字幕异常、混音失败和
@@ -2029,29 +2448,6 @@ def generate_video(
             )
             clip_stack.callback(video_clip.close)
 
-        bgm_enabled = bgm_service.should_use_bgm(
-            params.bgm_type, params.bgm_volume
-        )
-        if not bgm_enabled and params.bgm_type:
-            # 所有 BGM 来源共用这一条短路规则。音量不大于 0 时不能解析随机或
-            # 自定义文件，也不能加载提供商返回的文件，避免无意义的 IO 和混音。
-            logger.info(
-                f"skipping background music because volume is not positive: "
-                f"type={params.bgm_type}, volume={params.bgm_volume}"
-            )
-
-        # 提供商配乐可由任务编排层直接传入对应文件。None 表示沿用随机/自定义
-        # BGM 解析，空字符串明确禁用本条 BGM；但任何来源都必须先通过通用音量规则。
-        bgm_file = ""
-        if bgm_enabled:
-            bgm_file = (
-                bgm_file_override
-                if bgm_file_override is not None
-                else get_bgm_file(
-                    bgm_type=params.bgm_type,
-                    bgm_file=params.bgm_file,
-                )
-            )
         bgm_mix_succeeded = True
         if bgm_file:
             try:
