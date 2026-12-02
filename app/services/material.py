@@ -1662,6 +1662,31 @@ def _providers_for_source(source: str) -> list[str]:
     return ["pexels"]
 
 
+# Del clip solo se usan los primeros segundos (max_clip_duration), pero se descarga
+# entero: uno de 2 minutos pesa 100-250 MB frente a 10-20 MB uno de 15 s.
+SHORT_CLIP_SECONDS = 30
+
+
+def _download_priority(items: List[MaterialInfo]) -> List[MaterialInfo]:
+    """Orden de descarga: nuevos y cortos, nuevos largos, y los ya usados al final.
+
+    Los ya usados van del más antiguo al más reciente (material_history.prefer_unused);
+    dentro de cada grupo se respeta el orden de búsqueda.
+    """
+    ordered = material_history.prefer_unused(items)
+    used = material_history.used_keys()
+
+    def rank(item: MaterialInfo) -> tuple[bool, bool]:
+        key = material_history.item_key(item)
+        try:
+            long_clip = float(item.duration or 0) > SHORT_CLIP_SECONDS
+        except (TypeError, ValueError):
+            long_clip = False
+        return bool(key and key in used), long_clip
+
+    return sorted(ordered, key=rank)
+
+
 def download_videos(
     task_id: str,
     search_terms: List[str],
@@ -1711,8 +1736,7 @@ def download_videos(
                 except Exception as exc:  # un banco caído no deja el término sin clips
                     logger.warning(f"{provider} search failed for {search_term!r}: {type(exc).__name__}: {exc}")
             items = [item for row in itertools.zip_longest(*groups) for item in row if item is not None]
-        # Los clips ya usados en videos anteriores pasan al final de la cola.
-        return material_history.prefer_unused(items)
+        return _download_priority(items)
 
     material_directory = config.app.get("material_directory", "").strip()
     if material_directory == "task":
@@ -1759,8 +1783,8 @@ def download_videos(
     concat_mode_value = getattr(video_concat_mode, "value", video_concat_mode)
     if concat_mode_value == VideoConcatMode.random.value:
         random.shuffle(valid_video_items)
-        # Barajar sin perder la preferencia: primero clips nuevos, luego ya usados.
-        valid_video_items = material_history.prefer_unused(valid_video_items)
+        # Barajar sin perder la preferencia: nuevos y cortos primero, ya usados al final.
+        valid_video_items = _download_priority(valid_video_items)
 
     total_duration = 0.0
     on_downloaded = _covered_duration_reporter(
