@@ -39,6 +39,8 @@ _api_key_lock = threading.Lock()
 # A provider URL can point to an unexpectedly large object or never-ending stream.
 # Short stock and generated clips should stay well below this conservative cap.
 MAX_VIDEO_DOWNLOAD_BYTES = 512 * 1024 * 1024
+# Un clip atascado no debe congelar el video: se abandona y se pasa al siguiente candidato.
+MAX_VIDEO_DOWNLOAD_SECONDS = 600
 
 # 默认保持串行，与旧版行为一致；有需要时可在配置中提高库存素材并发数。
 _DEFAULT_MATERIAL_CONCURRENCY = 1
@@ -922,7 +924,13 @@ def save_video(
                 downloaded_bytes = 0
                 started_at = time.monotonic()
                 last_report_at = started_at
-                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                # Trozos pequeños: un servidor que manda bytes con cuentagotas no
+                # dispara el timeout de lectura, pero así se revisa el plazo total.
+                for chunk in response.iter_content(chunk_size=64 * 1024):
+                    if time.monotonic() - started_at > MAX_VIDEO_DOWNLOAD_SECONDS:
+                        raise TimeoutError(
+                            f"video download took longer than {MAX_VIDEO_DOWNLOAD_SECONDS} s"
+                        )
                     if chunk:
                         downloaded_bytes += len(chunk)
                         if downloaded_bytes > MAX_VIDEO_DOWNLOAD_BYTES:
