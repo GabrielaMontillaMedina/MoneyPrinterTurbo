@@ -1319,7 +1319,28 @@ _NASA_SKIP_WORDS = (
     "meeting", "conference", "briefing", "ceremony", "award", "portrait", "visit", "visits",
     "employee", "employees", "team", "panel", "speaks", "speech", "interview", "press",
     "groundbreaking", "building", "office", "staff", "tour", "students", "children", "logo",
+    "scientist", "scientists", "engineer", "engineers", "technician", "technicians",
+    "administrator", "director", "manager", "coordinator", "waits", "monitors", "watches",
+    "media", "audience", "spectators", "guests", "socks", "selfie",
 )
+# Si el término habla de un objeto del cielo, la imagen tiene que nombrarlo en su título o
+# etiquetas. Así «James Webb galaxies» no trae fotos del lanzamiento ni de la sala de control,
+# que solo mencionan el telescopio. Cada palabra del término se compara por su raíz.
+_NASA_SKY_STEMS = (
+    "galax", "nebula", "star", "cluster", "universe", "cosmic", "cosmos", "quasar", "supernova",
+    "pulsar", "planet", "exoplanet", "comet", "asteroid", "moon", "sun", "solar", "aurora",
+    "deep field", "black hole", "blackhole", "milky way", "jupiter", "saturn", "mars", "venus",
+    "mercury", "neptune", "uranus", "pluto", "earth",
+)
+
+
+def _nasa_sky_stems(search_term: str) -> List[str]:
+    term = search_term.lower()
+    stems = [stem for stem in _NASA_SKY_STEMS if stem in term]
+    if "blackhole" in stems:
+        stems = [s for s in stems if s != "blackhole"] + ["black hole"]
+    # «star» va dentro de «stars»/«starburst»; «sun» no debe saltar con «sunday».
+    return [s for s in dict.fromkeys(stems) if s != "sun" or re.search(r"\bsun\b", term)]
 
 
 def nasa_images_enabled() -> bool:
@@ -1332,8 +1353,24 @@ def search_videos_nasa(
     video_aspect: VideoAspect = VideoAspect.portrait,
 ) -> List[MaterialInfo]:
     aspect = VideoAspect(video_aspect)
-    params = {"q": search_term, "media_type": "image", "page_size": 100}
-    logger.info(f"searching images on nasa: term={search_term!r}")
+    sky_stems = _nasa_sky_stems(search_term)
+    items = _nasa_image_query(search_term, search_term, minimum_duration, aspect, sky_stems)
+    if not items and sky_stems:
+        # «James Webb galaxies» solo encuentra fotos del lanzamiento; «galaxies» sí trae galaxias.
+        subject = " ".join(w for w in search_term.split() if w.lower() not in _NASA_MISSION_WORDS)
+        if subject and subject.lower() != search_term.lower():
+            items = _nasa_image_query(subject, search_term, minimum_duration, aspect, sky_stems)
+    return items
+
+
+_NASA_MISSION_WORDS = {"james", "webb", "jwst", "hubble", "spitzer", "chandra", "telescope",
+                       "space", "nasa", "esa", "observatory"}
+
+
+def _nasa_image_query(query: str, search_term: str, minimum_duration: int, aspect: VideoAspect,
+                      sky_stems: List[str]) -> List[MaterialInfo]:
+    params = {"q": query, "media_type": "image", "page_size": 100}
+    logger.info(f"searching images on nasa: term={query!r}")
     try:
         r = trace_http_call(
             "GET", requests.get, f"{_NASA_SEARCH_URL}?{urlencode(params)}",
@@ -1360,6 +1397,10 @@ def search_videos_nasa(
         words = set(re.findall(r"[a-z]+", f"{text} {keywords}"))
         if words.intersection(_NASA_SKIP_WORDS):
             continue
+        if sky_stems:
+            named = f"{data.get('title') or ''} {keywords}".lower()
+            if not any(stem in named for stem in sky_stems):
+                continue
         preview = next((l for l in entry.get("links") or [] if isinstance(l, dict) and l.get("width")), None)
         width, height = (preview or {}).get("width"), (preview or {}).get("height")
         try:
