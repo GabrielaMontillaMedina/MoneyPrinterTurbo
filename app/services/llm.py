@@ -566,9 +566,26 @@ def generate_terms(
             '"search term 4", "search term 5"]'
         )
 
+    # Antes se pedía «añade siempre el tema principal»: salían «James Webb midnight» o
+    # «James Webb oxygen», y Pexels, que no conoce el nombre, buscaba solo «midnight»
+    # (un hombre cantando) u «oxygen» (gente con mascarilla). Cada término tiene que
+    # describir lo que se VE en pantalla con palabras que un banco de vídeo entienda.
     term_rule = (
-        "each search term should consist of 1-3 words, "
-        "always add the main subject of the video."
+        "each search term should consist of 2-4 words and describe one concrete thing "
+        "that can be SEEN on screen and found in a stock-video library (pexels, pixabay): "
+        "an object, a place, a natural phenomenon or an action. "
+        "Translate abstract ideas into the image that shows them, matching the theme of the video: "
+        "for a space video, 'data revision' becomes 'galaxy cluster deep space' and "
+        "'midnight' becomes 'starry night sky timelapse'. "
+        "Never return abstract or ambiguous words (data, revision, headlines, news, midnight, "
+        "oxygen, analysis, discovery, mystery) and never pair a proper name with an unrelated word. "
+        "Use a proper name (a telescope, a mission, a person) only when the term shows that exact thing, "
+        "e.g. 'James Webb telescope mirror'; otherwise describe the scene instead. "
+        "No technical jargon, catalogue codes or instrument names a stock library would not know "
+        "(e.g. 'JADES z14', 'GN-z11', 'NIRSpec', 'redshift'): describe what the image looks like. "
+        "Every term must contain a word for the setting of the video (for space: space, galaxy, "
+        "stars, nebula, planet, telescope...), so 'tiny red dots' becomes 'red dots deep space'. "
+        "No people, offices, cities, diagrams or text on screen unless the script is about them."
     )
     language_rule = "reply with english search terms only."
     language_reminder = (

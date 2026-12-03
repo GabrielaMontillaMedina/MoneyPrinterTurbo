@@ -55,6 +55,17 @@ def test_galaxy_term_only_keeps_images_that_name_a_galaxy(monkeypatch):
     assert items[0].source_info["search_term"] == "James Webb galaxies"
 
 
+def test_space_terms_drop_stock_videos_that_are_not_about_space():
+    term = "infrared stretched light space"
+    assert material._off_theme(term, "360-fisheye-view-of-highway-traffic-40890140")
+    assert material._off_theme(term, "a-man-singing-using-a-vintage-microphone-8040199")
+    assert not material._off_theme(term, "illuminating-abstract-purple-nebula-animation-36502226")
+    assert not material._off_theme(term, "galaxy, universe, stars")          # etiquetas de Pixabay
+    # Fuera del espacio no se filtra nada, ni cuando el vídeo no trae descripción.
+    assert not material._off_theme("city traffic night", "360-fisheye-view-of-highway-traffic")
+    assert not material._off_theme(term, "")
+
+
 def test_nasa_search_failure_returns_nothing(monkeypatch):
     def boom(*a, **k):
         raise OSError("sin red")

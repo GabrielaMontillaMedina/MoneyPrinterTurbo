@@ -372,6 +372,24 @@ def _filter_materials_by_aspect(
     return filtered_items
 
 
+# Pexels y Pixabay buscan por cualquier palabra del término: con «infrared stretched light
+# space» devolvían una autopista o un aparcamiento. Si el término es del espacio, el vídeo
+# tiene que serlo también según su título (Pexels) o sus etiquetas (Pixabay).
+_SPACE_THEME = re.compile(
+    r"\b(space|galax|stars?\b|starry|starfield|nebula|planet|cosmic|cosmos|universe|astronom|"
+    r"astronaut|telescope|rocket|orbit|satellite|moon|lunar|sun\b|solar|eclipse|earth|globe|"
+    r"milky|comet|asteroid|meteor|aurora|mars\b|jupiter|saturn|shuttle|spacecraft|spaceship|"
+    r"black.hole|supernova|celestial|constellation|deep.field|interstellar|quasar|pulsar)"
+)
+
+
+def _off_theme(search_term: str, description: str) -> bool:
+    """True si el término es del espacio y la descripción del vídeo no lo es."""
+    if not description or not _SPACE_THEME.search(search_term.lower()):
+        return False
+    return not _SPACE_THEME.search(description.lower().replace("-", " "))
+
+
 def search_videos_pexels(
     search_term: str,
     minimum_duration: int,
@@ -408,6 +426,10 @@ def search_videos_pexels(
         # loop through each video in the result
         for v in videos:
             if not isinstance(v, dict):
+                continue
+            # La URL de Pexels lleva el título: /video/orbiting-spacecraft-near-...-123/
+            slug = str(v.get("url") or "").rstrip("/").rsplit("/", 1)[-1]
+            if _off_theme(search_term, slug):
                 continue
             duration = v.get("duration")
             # check if video has desired minimum duration
@@ -560,6 +582,8 @@ def search_videos_pixabay(
         # loop through each video in the result
         for v in videos:
             if not isinstance(v, dict):
+                continue
+            if _off_theme(search_term, str(v.get("tags") or "")):
                 continue
             duration = v.get("duration")
             # check if video has desired minimum duration
