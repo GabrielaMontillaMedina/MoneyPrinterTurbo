@@ -70,11 +70,29 @@ def test_generate_video_asks_freesound_for_the_chosen_style():
 
 def test_auto_style_follows_the_topic(monkeypatch):
     from app.services import llm
-    monkeypatch.setattr(llm, "_generate_response", lambda _p: "Space ambient.")
-    assert freesound_music.pick_style("James Webb", "galaxias lejanas") == "space ambient"
+    monkeypatch.setattr(llm, "_generate_response", lambda _p: "Space.")
+    assert freesound_music.pick_style("James Webb", "galaxias lejanas") == "piano:space"
 
-    # Si la IA no responde algo válido, se decide por las palabras del tema.
+    # Si la IA no responde algo válido, se decide por las palabras del tema; siempre piano suave.
     monkeypatch.setattr(llm, "_generate_response", lambda _p: "Error: sin cuota")
-    assert freesound_music.pick_style("El misterio del crimen sin resolver", "") == "dark suspense"
-    assert freesound_music.pick_style("Los agujeros negros", "") == "space ambient"
+    assert freesound_music.pick_style("El misterio del crimen sin resolver", "") == "piano:melancholic sad"
+    assert freesound_music.pick_style("Los agujeros negros", "") == "piano:space"
+    assert freesound_music.pick_style("Cómo funciona el dinero", "") == "piano:ambient"
     assert freesound_music.pick_style("", "") == freesound_music.DEFAULT_QUERY
+    assert all(s.startswith("piano:") for s in freesound_music.AUTO_STYLES)
+
+
+def test_piano_styles_drop_beats_and_fill_up_with_ambient_piano(monkeypatch):
+    calls = []
+
+    def fake_get(_url, params, **_kw):
+        calls.append(params)
+        if params["query"] == "melancholic sad":
+            return _Resp({"results": [_sound(1), dict(_sound(2), name="Making Up (soft Hip Hop)")]})
+        return _Resp({"results": [_sound(3), dict(_sound(4), tags=["lo-fi", "piano"]), _sound(5)]})
+
+    monkeypatch.setattr(freesound_music.requests, "get", fake_get)
+    sounds = freesound_music.search("piano:melancholic sad", "k")
+    assert [s["id"] for s in sounds] == [1, 3, 5]
+    assert all("tag:piano" in c["filter"] for c in calls)
+    assert [c["query"] for c in calls] == ["melancholic sad", "ambient"]

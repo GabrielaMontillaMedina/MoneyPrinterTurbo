@@ -10,6 +10,7 @@ Las pistas se guardan en storage/bgm/freesound/<id>.mp3 y se reutilizan.
 import json
 import os
 import random
+import re
 import tempfile
 
 import requests
@@ -20,18 +21,30 @@ from app.services import bgm as bgm_service
 
 SEARCH_URL = "https://freesound.org/apiv2/search/text/"
 CC0_FILTER = 'license:"Creative Commons 0" duration:[90 TO 900] tag:music'
-DEFAULT_QUERY = "cinematic ambient"
 AUTO = "auto"
+# «piano:<matiz>» busca el matiz solo entre pistas con la etiqueta piano: piano suave,
+# como las canciones locales, que acompaña la voz sin cansar en un video largo.
+PIANO = "piano:"
+DEFAULT_QUERY = "piano:ambient"
 # Estilos que ofrece la web: búsqueda en Freesound → etiqueta en español.
 STYLES = {
-    AUTO: "Automático (según el tema)",
-    "space ambient": "Espacio / misterio",
-    "cinematic epic": "Épica / cinemática",
+    AUTO: "Automático · piano suave según el tema",
+    "piano:ambient": "Piano suave · ambiente",
+    "piano:space": "Piano suave · espacio",
+    "piano:cinematic": "Piano suave · cinemático",
+    "piano:melancholic sad": "Piano suave · melancólico",
+    "space ambient": "Espacio (sin piano)",
     "dark suspense": "Suspenso / oscuro",
-    "documentary background": "Documental",
-    "calm piano ambient": "Tranquila / piano",
+    "cinematic epic": "Épica",
     "upbeat happy": "Alegre",
 }
+# El estilo automático solo elige entre estos: siempre piano suave.
+AUTO_STYLES = [s for s in STYLES if s.startswith(PIANO)]
+# Lo que se cuela con la etiqueta piano y no sirve de fondo para narración.
+_SKIP_WORDS = ("hip hop", "hiphop", "beat", "trap", "lofi", "lo-fi", "jazzy", "jazz", "cyberpunk",
+               "dubstep", "edm", "techno", "rock", "metal", "drum", "drums", "rap")
+_SKIP_PATTERN = re.compile(r"\b(" + "|".join(re.escape(w.replace("-", " ")) for w in _SKIP_WORDS) + r")\b")
+_MIN_RESULTS = 5          # con menos, se usa «piano:ambient», que tiene muchas pistas
 _CANDIDATES = 15          # se elige al azar entre las más descargadas, para no repetir siempre
 _MAX_BYTES = 30 * 1024 * 1024
 
@@ -67,17 +80,36 @@ def _remember(sound: dict) -> None:
         pass
 
 
-def search(query: str, key: str) -> list[dict]:
+def _search_once(query: str, key: str) -> list[dict]:
+    piano = query.startswith(PIANO)
+    text = query[len(PIANO):] if piano else query
     params = {
-        "query": query, "filter": CC0_FILTER, "sort": "downloads_desc", "page_size": _CANDIDATES,
-        "fields": "id,name,duration,license,username,previews", "token": key,
+        "query": text, "filter": CC0_FILTER + (" tag:piano" if piano else ""), "sort": "downloads_desc",
+        "page_size": _CANDIDATES, "fields": "id,name,duration,license,username,tags,previews", "token": key,
     }
     r = requests.get(SEARCH_URL, params=params, proxies=config.proxy, timeout=(20, 40))
     r.raise_for_status()
-    results = r.json().get("results") or []
-    # Doble control: el filtro ya pide CC0, pero solo entra lo que la API confirma como CC0.
-    return [s for s in results if "publicdomain/zero" in str(s.get("license") or "")
-            and (s.get("previews") or {}).get("preview-hq-mp3")]
+    sounds = []
+    for s in r.json().get("results") or []:
+        # Doble control: el filtro ya pide CC0, pero solo entra lo que la API confirma como CC0.
+        if "publicdomain/zero" not in str(s.get("license") or ""):
+            continue
+        if not (s.get("previews") or {}).get("preview-hq-mp3"):
+            continue
+        described = f"{s.get('name') or ''} {' '.join(s.get('tags') or [])}".lower().replace("-", " ")
+        if piano and _SKIP_PATTERN.search(described):
+            continue
+        sounds.append(s)
+    return sounds
+
+
+def search(query: str, key: str) -> list[dict]:
+    sounds = _search_once(query, key)
+    if len(sounds) < _MIN_RESULTS and query.startswith(PIANO) and query != DEFAULT_QUERY:
+        # «piano:melancholic sad» tiene muy pocas pistas: se completa con piano ambiente.
+        seen = {s.get("id") for s in sounds}
+        sounds += [s for s in _search_once(DEFAULT_QUERY, key) if s.get("id") not in seen]
+    return sounds
 
 
 def _download(sound: dict) -> str:
@@ -111,24 +143,20 @@ def _cached_tracks() -> list[str]:
             if n.endswith(".mp3") and not n.startswith(".")]
 
 
-# Respaldo sin IA: palabras del tema (inglés y español) → estilo.
+# Respaldo sin IA: palabras del tema (inglés y español) → matiz del piano suave.
 _STYLE_KEYWORDS = {
-    "space ambient": ("space", "espacio", "galax", "universe", "universo", "cosmos", "cósm", "cosmic",
-                      "planet", "estrella", "star", "nebul", "black hole", "agujero", "nasa",
-                      "webb", "hubble", "astron", "alien", "marte", "mars", "luna", "moon"),
-    "dark suspense": ("misterio", "mystery", "crimen", "crime", "asesin", "murder", "terror", "horror",
-                      "miedo", "fear", "oscur", "dark", "paranormal", "fantasma", "ghost", "secret",
-                      "desaparec", "conspira"),
-    "cinematic epic": ("guerra", "war", "imperio", "empire", "batalla", "battle", "historia de",
-                       "roma", "rome", "vikingo", "viking", "épic", "epic", "héroe", "hero"),
-    "documentary background": ("historia", "history", "ciencia", "science", "tecnolog", "technolog",
-                               "econom", "dinero", "money", "naturaleza", "nature", "animal", "océano",
-                               "ocean", "inventos", "invention"),
-    "calm piano ambient": ("relaj", "relax", "calma", "calm", "medita", "dormir", "sleep", "motivac",
-                           "reflex", "vida", "life"),
-    "upbeat happy": ("divertid", "fun", "curios", "datos curiosos", "comida", "food", "viaje", "travel",
-                     "alegr", "happy", "niños", "kids"),
+    "piano:space": ("space", "espacio", "galax", "universe", "universo", "cosmos", "cósm", "cosmic",
+                    "planet", "estrella", "star", "nebul", "black hole", "agujero", "nasa",
+                    "webb", "hubble", "astron", "alien", "marte", "mars", "luna", "moon", "wolke"),
+    "piano:melancholic sad": ("misterio", "mystery", "crimen", "crime", "asesin", "murder", "terror",
+                              "horror", "miedo", "fear", "oscur", "dark", "paranormal", "fantasma",
+                              "ghost", "desaparec", "tragedi", "tragedy", "muerte", "death", "triste"),
+    "piano:cinematic": ("guerra", "war", "imperio", "empire", "batalla", "battle", "roma", "rome",
+                        "vikingo", "viking", "épic", "epic", "héroe", "hero", "revoluci"),
 }
+# Cómo se le presentan los matices a la IA.
+_MOODS = {"space": "piano:space", "ambient": "piano:ambient", "cinematic": "piano:cinematic",
+          "melancholic": "piano:melancholic sad"}
 
 
 def _style_from_keywords(text: str) -> str:
@@ -139,21 +167,23 @@ def _style_from_keywords(text: str) -> str:
 
 
 def pick_style(subject: str = "", script: str = "") -> str:
-    """Elige el estilo de música que encaja con el tema del video."""
+    """Elige el matiz de piano suave que encaja con el tema del video."""
     text = f"{subject}\n{script}".strip()
     if not text:
         return DEFAULT_QUERY
-    choices = [s for s in STYLES if s != AUTO]
     try:
         from app.services import llm
         prompt = (
-            "Choose the background music style that best fits this YouTube video. "
-            f"Answer with exactly one of these options and nothing else: {', '.join(choices)}.\n\n"
+            "This YouTube video will have soft piano background music under the narration for its whole "
+            "length, so it must stay calm and never tiring. Choose the piano mood that best fits the topic: "
+            "space (cosmos, astronomy), cinematic (history, wars, big stories), melancholic (crime, mystery, "
+            "tragedy) or ambient (anything else). "
+            f"Answer with exactly one word: {', '.join(_MOODS)}.\n\n"
             f"Video subject: {subject[:300]}\nScript start: {script[:1500]}"
         )
         answer = str(llm._generate_response(prompt) or "").strip().strip('."\'').lower()
-        for style in choices:
-            if style in answer:
+        for mood, style in _MOODS.items():
+            if not answer.startswith("error") and mood in answer:
                 logger.info(f"background music style chosen by the LLM: {style!r}")
                 return style
         logger.warning(f"LLM gave no usable music style: {answer[:80]!r}")
