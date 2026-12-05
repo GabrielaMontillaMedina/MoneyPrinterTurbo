@@ -93,6 +93,24 @@ def check_coverr(key: str) -> CheckResult:
 
 CHECKS = {"pexels": check_pexels, "pixabay": check_pixabay, "coverr": check_coverr}
 
+
+def check_freesound(key: str) -> CheckResult:
+    """Clave de la API de Freesound (música de fondo CC0)."""
+    if not key:
+        return CheckResult(False, "Falta la clave")
+    try:
+        r = _get("https://freesound.org/apiv2/search/text/?"
+                 + urlencode({"query": "piano", "page_size": 1, "fields": "id", "token": key}))
+    except requests.RequestException as exc:
+        return _network_error(exc)
+    if r.status_code == 200:
+        return CheckResult(True, "Clave válida")
+    if r.status_code in (401, 403):
+        return CheckResult(False, "Freesound rechazó la clave")
+    if r.status_code == 429:
+        return CheckResult(True, "Clave válida (límite de uso alcanzado por ahora)")
+    return CheckResult(False, f"Respuesta inesperada de Freesound ({r.status_code})")
+
 # Modelos de Groq que no sirven para escribir texto (voz, moderación…).
 _GROQ_NON_CHAT = ("whisper", "guard", "tts", "playai", "distil", "prompt-guard")
 

@@ -1418,6 +1418,16 @@ def _run_benchmark():
     st.session_state["bench_msg"] = "10 s de video 1080p → " + " | ".join(parts)
 
 
+def _save_freesound_key():
+    key = st.session_state.get("set_freesound_key", "").strip()
+    _persist({"freesound_api_key": key})
+    st.session_state["check_freesound"] = key_check.check_freesound(key) if key else None
+
+
+def _verify_freesound_key():
+    st.session_state["check_freesound"] = key_check.check_freesound(freesound_music.api_key())
+
+
 def _save_groq_key():
     _persist({"groq_api_key": st.session_state.get("set_groq_key", "").strip()})
     cached_groq_check.clear()
@@ -1651,6 +1661,20 @@ def settings_page():
                 if source_keys(provider):
                     s_r.button("Verificar", key=f"verify_{provider}", on_click=_verify_key,
                                args=(provider,), use_container_width=True)
+
+        with st.container(border=True, key="card_freesound"):
+            md("<div class='sp-card-title'>Música de fondo<span class='meta'>Freesound · sin copyright</span></div>")
+            st.session_state.setdefault("set_freesound_key", freesound_music.api_key())
+            st.text_input("Clave Freesound", key="set_freesound_key", type="password",
+                          on_change=_save_freesound_key,
+                          help="Gratis en freesound.org/apiv2/apply. Solo se usan pistas CC0 (dominio público). "
+                               "Pega la clave y pulsa Enter.")
+            f_l, f_r = st.columns([4, 1], vertical_alignment="center")
+            f_l.markdown(_status_line(st.session_state.get("check_freesound"), bool(freesound_music.api_key())),
+                         unsafe_allow_html=True)
+            if freesound_music.api_key():
+                f_r.button("Verificar", key="verify_freesound", on_click=_verify_freesound_key,
+                           use_container_width=True)
 
         with st.container(border=True, key="card_12"):
             md("<div class='sp-card-title'>Render<span class='meta'>cómo se codifica el MP4</span></div>")
