@@ -983,14 +983,16 @@ def delete_files(files: List[str] | str):
             logger.warning(f"failed to delete temporary file {file}: {str(e)}")
 
 
-def get_bgm_file(bgm_type: str = "random", bgm_file: str = "", bgm_query: str = ""):
+def get_bgm_file(bgm_type: str = "random", bgm_file: str = "", bgm_query: str = "",
+                 subject: str = "", script: str = ""):
     if not bgm_type:
         return ""
 
     if bgm_type == "freesound":
         # Música CC0 de Freesound: sin reclamos de derechos de autor en YouTube.
+        # Con estilo «auto», se elige según el tema y el guion del video.
         from app.services import freesound_music
-        return freesound_music.get_track(bgm_query)
+        return freesound_music.get_track(bgm_query, subject=subject, script=script)
 
     if bgm_file:
         try:
@@ -1977,7 +1979,8 @@ def _resolve_bgm_file(params: VideoParams, bgm_file_override: str | None) -> str
     if bgm_file_override is not None:
         return bgm_file_override
     return get_bgm_file(bgm_type=params.bgm_type, bgm_file=params.bgm_file,
-                        bgm_query=getattr(params, "bgm_query", "") or "")
+                        bgm_query=getattr(params, "bgm_query", "") or "",
+                        subject=params.video_subject or "", script=params.video_script or "")
 
 
 def _render_final_with_ffmpeg(

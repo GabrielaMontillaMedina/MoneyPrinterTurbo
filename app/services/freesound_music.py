@@ -21,8 +21,10 @@ from app.services import bgm as bgm_service
 SEARCH_URL = "https://freesound.org/apiv2/search/text/"
 CC0_FILTER = 'license:"Creative Commons 0" duration:[90 TO 900] tag:music'
 DEFAULT_QUERY = "cinematic ambient"
-# Estilos que ofrece la web: etiqueta en español → búsqueda en Freesound.
+AUTO = "auto"
+# Estilos que ofrece la web: búsqueda en Freesound → etiqueta en español.
 STYLES = {
+    AUTO: "Automático (según el tema)",
     "space ambient": "Espacio / misterio",
     "cinematic epic": "Épica / cinemática",
     "dark suspense": "Suspenso / oscuro",
@@ -109,9 +111,64 @@ def _cached_tracks() -> list[str]:
             if n.endswith(".mp3") and not n.startswith(".")]
 
 
-def get_track(query: str = "") -> str:
+# Respaldo sin IA: palabras del tema (inglés y español) → estilo.
+_STYLE_KEYWORDS = {
+    "space ambient": ("space", "espacio", "galax", "universe", "universo", "cosmos", "cósm", "cosmic",
+                      "planet", "estrella", "star", "nebul", "black hole", "agujero", "nasa",
+                      "webb", "hubble", "astron", "alien", "marte", "mars", "luna", "moon"),
+    "dark suspense": ("misterio", "mystery", "crimen", "crime", "asesin", "murder", "terror", "horror",
+                      "miedo", "fear", "oscur", "dark", "paranormal", "fantasma", "ghost", "secret",
+                      "desaparec", "conspira"),
+    "cinematic epic": ("guerra", "war", "imperio", "empire", "batalla", "battle", "historia de",
+                       "roma", "rome", "vikingo", "viking", "épic", "epic", "héroe", "hero"),
+    "documentary background": ("historia", "history", "ciencia", "science", "tecnolog", "technolog",
+                               "econom", "dinero", "money", "naturaleza", "nature", "animal", "océano",
+                               "ocean", "inventos", "invention"),
+    "calm piano ambient": ("relaj", "relax", "calma", "calm", "medita", "dormir", "sleep", "motivac",
+                           "reflex", "vida", "life"),
+    "upbeat happy": ("divertid", "fun", "curios", "datos curiosos", "comida", "food", "viaje", "travel",
+                     "alegr", "happy", "niños", "kids"),
+}
+
+
+def _style_from_keywords(text: str) -> str:
+    text = text.lower()
+    scores = {style: sum(text.count(word) for word in words) for style, words in _STYLE_KEYWORDS.items()}
+    best = max(scores, key=scores.get)
+    return best if scores[best] > 0 else DEFAULT_QUERY
+
+
+def pick_style(subject: str = "", script: str = "") -> str:
+    """Elige el estilo de música que encaja con el tema del video."""
+    text = f"{subject}\n{script}".strip()
+    if not text:
+        return DEFAULT_QUERY
+    choices = [s for s in STYLES if s != AUTO]
+    try:
+        from app.services import llm
+        prompt = (
+            "Choose the background music style that best fits this YouTube video. "
+            f"Answer with exactly one of these options and nothing else: {', '.join(choices)}.\n\n"
+            f"Video subject: {subject[:300]}\nScript start: {script[:1500]}"
+        )
+        answer = str(llm._generate_response(prompt) or "").strip().strip('."\'').lower()
+        for style in choices:
+            if style in answer:
+                logger.info(f"background music style chosen by the LLM: {style!r}")
+                return style
+        logger.warning(f"LLM gave no usable music style: {answer[:80]!r}")
+    except Exception as exc:
+        logger.warning(f"music style from LLM failed: {type(exc).__name__}: {exc}")
+    style = _style_from_keywords(text)
+    logger.info(f"background music style from keywords: {style!r}")
+    return style
+
+
+def get_track(query: str = "", subject: str = "", script: str = "") -> str:
     """Ruta local de una pista CC0 de Freesound para el estilo pedido, o "" si no hay."""
-    query = (query or "").strip() or DEFAULT_QUERY
+    query = (query or "").strip()
+    if not query or query == AUTO:
+        query = pick_style(subject, script)
     key = api_key()
     if key:
         try:

@@ -65,4 +65,16 @@ def test_nothing_available_means_no_music(monkeypatch, tmp_path):
 def test_generate_video_asks_freesound_for_the_chosen_style():
     with patch.object(freesound_music, "get_track", return_value="track.mp3") as get_track:
         assert video.get_bgm_file("freesound", "", "dark suspense") == "track.mp3"
-    get_track.assert_called_once_with("dark suspense")
+    get_track.assert_called_once_with("dark suspense", subject="", script="")
+
+
+def test_auto_style_follows_the_topic(monkeypatch):
+    from app.services import llm
+    monkeypatch.setattr(llm, "_generate_response", lambda _p: "Space ambient.")
+    assert freesound_music.pick_style("James Webb", "galaxias lejanas") == "space ambient"
+
+    # Si la IA no responde algo válido, se decide por las palabras del tema.
+    monkeypatch.setattr(llm, "_generate_response", lambda _p: "Error: sin cuota")
+    assert freesound_music.pick_style("El misterio del crimen sin resolver", "") == "dark suspense"
+    assert freesound_music.pick_style("Los agujeros negros", "") == "space ambient"
+    assert freesound_music.pick_style("", "") == freesound_music.DEFAULT_QUERY
