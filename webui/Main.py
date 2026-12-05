@@ -31,7 +31,7 @@ from app.models import const  # noqa: E402
 from app.models.schema import VideoAspect, VideoConcatMode, VideoParams  # noqa: E402
 from app.services import bgm as bgm_service  # noqa: E402
 from app.services import exporter, key_check, llm, modal_voice, render_check, shorts, voice, webui_task  # noqa: E402
-from app.services import vertical_shorts  # noqa: E402
+from app.services import freesound_music, vertical_shorts  # noqa: E402
 from app.services import state as sm  # noqa: E402
 from app.utils import utils  # noqa: E402
 
@@ -672,13 +672,21 @@ def video_page():
 
         with st.container(border=True, key="card_2"):
             music_files = bgm_service.list_bgm_files()
-            md("<div class='sp-card-title'>Música de fondo<span class='meta'>biblioteca local</span></div>")
+            md("<div class='sp-card-title'>Música de fondo<span class='meta'>sin copyright · Freesound CC0</span></div>")
             music_choice = st.selectbox(
-                "Música", ["random", "none", "file", "upload"], label_visibility="collapsed",
-                format_func={"random": f"Aleatoria · {len(music_files)} pistas", "none": "Sin música",
-                             "file": "Elegir pista", "upload": "Subir mi pista"}.get)
+                "Música", ["freesound", "random", "none", "file", "upload"], label_visibility="collapsed",
+                format_func={"freesound": "Sin copyright (Freesound)",
+                             "random": f"Aleatoria local · {len(music_files)} pistas", "none": "Sin música",
+                             "file": "Elegir pista", "upload": "Subir mi pista"}.get,
+                help="Freesound: solo pistas de dominio público (CC0), sin reclamos en YouTube. "
+                     "Las pistas locales pueden tener derechos de autor.")
             bgm_file = ""
-            if music_choice == "file" and music_files:
+            bgm_query = ""
+            if music_choice == "freesound":
+                bgm_query = st.selectbox("Estilo", list(freesound_music.STYLES),
+                                         format_func=freesound_music.STYLES.get, key="bgm_style",
+                                         label_visibility="collapsed")
+            elif music_choice == "file" and music_files:
                 bgm_file = st.selectbox("Pista", music_files, format_func=os.path.basename,
                                         label_visibility="collapsed")
             elif music_choice == "upload":
@@ -750,8 +758,8 @@ def video_page():
             subtitle_enabled=subtitles_on, subtitle_position=position, font_name=font_name,
             font_size=int(font_size), text_fore_color=text_color, stroke_color=stroke_color,
             stroke_width=1.5, subtitle_animation=sub_animation,
-            bgm_type="" if music_choice == "none" else ("custom" if bgm_file else "random"),
-            bgm_file=bgm_file, bgm_volume=bgm_volume,
+            bgm_type=_bgm_type(music_choice, bgm_file),
+            bgm_file=bgm_file, bgm_volume=bgm_volume, bgm_query=bgm_query,
             n_threads=max(2, (os.cpu_count() or 4) // 2),
         )
         task_id = webui_task.submit_generation(task_id=utils.get_uuid(), params=params,
@@ -893,23 +901,36 @@ def short_voice_card(script: str) -> tuple[str, str, float]:
     return lang, voice_name, rate
 
 
-def short_music_card() -> tuple[str, str, float]:
+def _bgm_type(choice: str, bgm_file: str) -> str:
+    if choice == "none":
+        return ""
+    if choice == "freesound":
+        return "freesound"
+    return "custom" if bgm_file else "random"
+
+
+def short_music_card() -> tuple[str, str, float, str]:
     with st.container(border=True, key="card_sv_music"):
         music_files = bgm_service.list_bgm_files()
-        md("<div class='sp-card-title'>Música de fondo<span class='meta'>biblioteca local</span></div>")
-        choice = st.selectbox("Música", ["random", "none", "file"], key="sv_music", label_visibility="collapsed",
-                              format_func={"random": f"Aleatoria · {len(music_files)} pistas",
+        md("<div class='sp-card-title'>Música de fondo<span class='meta'>sin copyright · Freesound CC0</span></div>")
+        choice = st.selectbox("Música", ["freesound", "random", "none", "file"], key="sv_music",
+                              label_visibility="collapsed",
+                              format_func={"freesound": "Sin copyright (Freesound)",
+                                           "random": f"Aleatoria local · {len(music_files)} pistas",
                                            "none": "Sin música", "file": "Elegir pista"}.get)
         bgm_file = ""
-        if choice == "file" and music_files:
+        bgm_query = ""
+        if choice == "freesound":
+            bgm_query = st.selectbox("Estilo", list(freesound_music.STYLES), format_func=freesound_music.STYLES.get,
+                                     key="sv_bgm_style", label_visibility="collapsed")
+        elif choice == "file" and music_files:
             bgm_file = st.selectbox("Pista", music_files, format_func=os.path.basename, key="sv_music_file",
                                     label_visibility="collapsed")
         volume = 0.0
         if choice != "none":
             value_row("Volumen", f"{st.session_state.get('sv_bgm_vol', 0.15) * 100:.0f}%")
             volume = st.slider("Volumen", 0.0, 1.0, 0.15, 0.05, key="sv_bgm_vol", label_visibility="collapsed")
-    bgm_type = "" if choice == "none" else ("custom" if bgm_file else "random")
-    return bgm_type, bgm_file, volume
+    return _bgm_type(choice, bgm_file), bgm_file, volume, bgm_query
 
 
 def _set_plans(plans: list, origin: str, source_path: str = ""):
@@ -1048,7 +1069,7 @@ def shorts_page():
             with st.container(border=True, key="card_sv_voice_note"):
                 md("<div class='sp-card-title'>Voz</div><div class='sp-meta'>Se usa la voz original del video, "
                    "con sus mismos subtítulos para cada tramo.</div>")
-        bgm_type, bgm_file, bgm_volume = short_music_card()
+        bgm_type, bgm_file, bgm_volume, bgm_query = short_music_card()
 
         with st.expander("Estilo de subtítulos"):
             subtitles_on = st.toggle("Mostrar subtítulos", value=True, key="sv_subs_on")
@@ -1095,7 +1116,7 @@ def shorts_page():
             subtitle_position="custom" if position == "safe" else position,
             custom_position=SAFE_POSITION, font_name=font_name, font_size=int(font_size),
             text_fore_color=text_color, stroke_color=stroke_color, stroke_width=1.5,
-            bgm_type=bgm_type, bgm_file=bgm_file, bgm_volume=bgm_volume,
+            bgm_type=bgm_type, bgm_file=bgm_file, bgm_volume=bgm_volume, bgm_query=bgm_query,
             n_threads=max(2, (os.cpu_count() or 4) // 2),
         )
         items = [vertical_shorts.ShortPlan(p["title"], p["script"], p.get("start"), p.get("end")) for p in chosen]

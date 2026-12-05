@@ -145,6 +145,8 @@ class VideoParams(BaseModel):
     bgm_type: Optional[str] = "random"
     bgm_file: Optional[str] = ""
     bgm_volume: Optional[float] = Field(default=0.2, allow_inf_nan=False)
+    # Con bgm_type="freesound": qué buscar (p. ej. "space ambient").
+    bgm_query: Optional[str] = ""
 
     subtitle_enabled: Optional[bool] = True
     subtitle_position: Optional[str] = config.ui.get(
