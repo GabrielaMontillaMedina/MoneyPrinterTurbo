@@ -34,6 +34,7 @@ from app.services import exporter, key_check, llm, modal_voice, render_check, sh
 from app.services import freesound_music, vertical_shorts  # noqa: E402
 from app.services import state as sm  # noqa: E402
 from app.utils import utils  # noqa: E402
+from webui import media_server  # noqa: E402
 
 st.set_page_config(page_title="Splicer", page_icon=str(Path(__file__).with_name("splicer-icon.png")), layout="wide",
                    initial_sidebar_state="collapsed")
@@ -95,6 +96,16 @@ def esc(text) -> str:
 
 def md(markup: str):
     st.markdown(markup, unsafe_allow_html=True)
+
+
+def play_video(path: str):
+    """Reproductor que sirve el archivo por trozos: st.video(ruta) lo carga entero en memoria
+    y con videos grandes se queda cargando sin fin."""
+    if not path or not os.path.isfile(path):
+        st.video(path)
+        return
+    host = (st.context.headers.get("Host") or "127.0.0.1").rsplit(":", 1)[0] or "127.0.0.1"
+    st.video(media_server.url_for(path, browser_host=host))
 
 
 def save_settings(section: str, changes: dict):
@@ -767,7 +778,15 @@ def video_page():
         st.session_state["video_task"] = task_id
         st.query_params["task"] = task_id      # sobrevive a recargar el navegador
 
-    @st.fragment(run_every=2)
+    def _task_finished() -> bool:
+        tid = st.session_state.get("video_task")
+        t = sm.state.get_task(tid) if tid else None
+        return bool(t) and t.get("state") in (const.TASK_STATE_COMPLETE, const.TASK_STATE_FAILED)
+
+    # Solo se refresca mientras el video se genera: refrescar el video terminado reinicia el reproductor.
+    panel_live = not _task_finished()
+
+    @st.fragment(run_every=2 if panel_live else None)
     def task_panel():
         task_id = st.session_state.get("video_task")
         task = (sm.state.get_task(task_id) or None) if task_id else None
@@ -775,10 +794,12 @@ def video_page():
             md(pipeline_html(None))
             return
         state = task.get("state")
+        if panel_live and state in (const.TASK_STATE_COMPLETE, const.TASK_STATE_FAILED):
+            st.rerun(scope="app")   # recarga una vez la página para dejar el panel quieto
         if state == const.TASK_STATE_COMPLETE:
             md(progress_card(task))
             for path in task.get("videos") or []:
-                st.video(path)
+                play_video(path)
             export_dir = task.get("export_dir")
             folder = export_dir or os.path.dirname((task.get("videos") or [""])[0])
             md("<div class='sp-card-title' style='margin-top:4px'>Tu video está en esta carpeta</div>")
@@ -975,7 +996,7 @@ def shorts_page():
                 source = short_source_picker()
                 if source:
                     topic = source.topic
-                    st.video(source.final_video)
+                    play_video(source.final_video)
                     if not source.srt_file:
                         st.warning("Este video no tiene subtítulos (.srt). Sin ellos no puedo saber qué se dice "
                                    "en cada tramo ni buscar clips para él.")
@@ -1185,7 +1206,7 @@ def shorts_batch_panel():
         with cols[i % 4]:
             with st.container(border=True, key=f"card_sv_out_{i}"):
                 if video:
-                    st.video(video)
+                    play_video(video)
                 else:
                     state = task.get("state")
                     if state == const.TASK_STATE_FAILED:
@@ -1239,7 +1260,7 @@ def reframe_section():
                             fh.write(srt_upload.getbuffer())
                     source = shorts.SourceVideo(upload.name, path, None, srt_path, Path(upload.name).stem)
             if source:
-                st.video(source.final_video)
+                play_video(source.final_video)
 
     with right:
         with st.container(border=True, key="card_4"):
@@ -1297,7 +1318,7 @@ def reframe_section():
         cols = st.columns(5)
         for i, item in enumerate(job.outputs):
             with cols[i % 5]:
-                st.video(item["path"])
+                play_video(item["path"])
                 md(f"<div class='sp-clip-title'>{esc(item['title'])}</div>"
                    f"<div class='sp-clip-meta'>{fmt_minutes(item['start'])} → {fmt_minutes(item['end'])}</div>")
 
@@ -1334,7 +1355,7 @@ def video_gallery(limit: int, key_prefix: str, columns: int = 3):
     for i, item in enumerate(videos):
         with cols[i % columns]:
             with st.container(border=True, key=f"card_{key_prefix}_{i}"):
-                st.video(item.final_video)
+                play_video(item.final_video)
                 md(f"<div class='sp-clip-title'>{esc(item.topic or 'Sin título')}</div>"
                    f"<div class='sp-clip-meta'>{esc(item.label.split(' · ')[-1])}</div>")
                 b1, b2, b3 = st.columns([5, 5, 3])
